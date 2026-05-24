@@ -211,10 +211,20 @@
       lastElementCount = snap.elements.length;
       return;
     }
+    // 사용자 액션 없는 자동 변화(광고/타이머 등) 는 기록 안 함.
+    // - url/initial: URL 전환 또는 페이지 진입 — 항상 기록
+    // - container/count: DOM 변화만 — 직전 500ms 클릭 trigger 가 있을 때만 기록
+    const inTriggerWindow = Date.now() <= pendingTriggerExpiresAt;
+    const isPageEntry = reason === "url" || reason === "initial";
+    if (!isPageEntry && !inTriggerWindow) {
+      // referrer 흐름 깨지지 않도록 lastStateId 는 갱신하지 않는다.
+      // (다음 진짜 변화의 referrer 가 직전 사용자 state 를 가리키도록)
+      lastElementCount = snap.elements.length;
+      return;
+    }
     previousStateId = lastStateId;
     lastStateId = snap.state_id;
-    const triggerXpath =
-      Date.now() <= pendingTriggerExpiresAt ? pendingTriggerXpath : null;
+    const triggerXpath = inTriggerWindow ? pendingTriggerXpath : null;
     pendingTriggerXpath = null;
     pendingTriggerExpiresAt = 0;
     try {

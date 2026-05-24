@@ -265,19 +265,42 @@ async function callPlan(query, snapshot) {
     });
     await saveSession(data.session_id, data.expires_at);
     const target = data.target_element;
+
+    // 의도가 모호 — 사용자에게 다시 묻고 흐름 종료.
+    if (data.resolution === "needs_clarification") {
+      return {
+        session_id: data.session_id,
+        expires_at: data.expires_at,
+        explanation: `❓ ${data.notice || "요청을 좀 더 구체적으로 알려주실 수 있을까요?"}`,
+        actions: [],
+        needs_more_elements: false,
+      };
+    }
+
     const navPath = (data.navigation_path || []).map(deferClickAction);
-    // 캡처된 xpath 는 페이지 변동에 약하니, target 의 text 가 있으면 text 매칭 우선.
-    const finalClick = target
+    // target 이 빈 객체 (xpath 없음) 면 direct_navigate 폴백 — 최종 click 없음.
+    const hasTarget = target && (target.xpath || target.text);
+    const finalClick = hasTarget
       ? (target.text && target.text.trim()
           ? [{ type: "await_click_text", text: target.text.trim() }]
-          : [{ type: "await_click", xpath: target.xpath }])
+          : (target.xpath
+              ? [{ type: "await_click", xpath: target.xpath }]
+              : []))
       : [];
+    // 서버의 reasoning 이 있으면 사용, 아니면 fallback 메시지.
+    const baseExplain = data.reasoning && data.reasoning.trim()
+      ? data.reasoning.trim()
+      : (target
+          ? `'${target.text || target.tag}' 요소를 찾았습니다.`
+          : "관련 요소를 찾지 못했습니다.");
+    // notice 가 있으면 explanation 위에 한 줄 더 붙임 (로그인 안내 등).
+    const explanation = data.notice
+      ? `⚠️ ${data.notice}\n${baseExplain}`
+      : baseExplain;
     return {
       session_id: data.session_id,
       expires_at: data.expires_at,
-      explanation: target
-        ? `'${target.text || target.tag}' 요소를 찾았습니다.`
-        : "관련 요소를 찾지 못했습니다.",
+      explanation,
       actions: [...navPath, ...finalClick],
       needs_more_elements: !target,
     };

@@ -68,7 +68,7 @@ import { callPlan, callBaseline, callJudge, callDomCheck, callDomUpload, callAdm
 - `findByText(text, elements)`
 
 ### 탐색 자동 감지 (`bench_explore` ON 시 의미)
-- `pushStateChanged(reason)` — DOM snapshot 후 state_id 변경됐으면 `BENCH_STATE_CHANGED` 전송
+- `pushStateChanged(reason)` — DOM snapshot 후 state_id 변경됐으면 `BENCH_STATE_CHANGED` 전송. **광고/타이머 노이즈 차단**: `reason in {url, initial}` (페이지 전환/첫 진입) 이거나 직전 500ms 안에 클릭 trigger 가 있을 때만 emit. 그 외(`container`/`count` 인데 클릭 없음) 는 skip — `lastStateId` 도 안 바꿔서 referrer 가 직전 사용자 state 를 가리키도록 유지
 - `scheduleSnapshot(reason, delay=250)` — debounce
 - URL 변화 (`pushState/replaceState/popstate/hashchange`) → 100ms 후 스냅샷
 - MutationObserver: main/dialog/tabpanel 컨테이너 교체 OR 인터랙션 요소 수 ±5 변화
