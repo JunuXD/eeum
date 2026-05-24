@@ -48,7 +48,10 @@ export async function saveCase(caseObj) {
 
 export async function saveRun(runObj) {
   const slug = isoSlug(runObj.started_at || new Date().toISOString());
-  const filename = `${slug}_${runObj.mode}_${runObj.run_id.slice(0, 8)}.json`;
+  const tag = Array.isArray(runObj.modes)
+    ? runObj.modes.join("-")
+    : runObj.mode || "run";
+  const filename = `${slug}_${tag}_${runObj.run_id.slice(0, 8)}.json`;
   return downloadJSON("runs", filename, runObj);
 }
 

@@ -7,7 +7,15 @@
 
 import "./config.js";
 import { saveCase, saveRun, saveSnapshot } from "./lib/storage.js";
-import { callPlan, callBaseline, callJudge, callDomCheck, callDomUpload } from "./lib/api.js";
+import {
+  callPlan,
+  callBaseline,
+  callJudge,
+  callDomCheck,
+  callDomUpload,
+  callAdminStats,
+  callAdminReset,
+} from "./lib/api.js";
 
 const CFG = self.EEUM_BENCH_CONFIG;
 
@@ -180,6 +188,30 @@ async function handlePanelMessage(port, msg) {
         port.postMessage({ type: "EXPLORE_STATE", payload: { on: !!bench_explore } });
         break;
       }
+      case "BENCH_DB_STATS": {
+        try {
+          const data = await callAdminStats();
+          port.postMessage({ type: "DB_STATS_RESULT", payload: data });
+        } catch (err) {
+          port.postMessage({
+            type: "DB_STATS_RESULT",
+            payload: { error: String(err.message || err) },
+          });
+        }
+        break;
+      }
+      case "BENCH_DB_RESET": {
+        try {
+          const data = await callAdminReset();
+          port.postMessage({ type: "DB_RESET_RESULT", payload: data });
+        } catch (err) {
+          port.postMessage({
+            type: "DB_RESET_RESULT",
+            payload: { error: String(err.message || err) },
+          });
+        }
+        break;
+      }
       default:
         console.warn("[bench] unknown panel msg", msg);
     }
@@ -189,60 +221,76 @@ async function handlePanelMessage(port, msg) {
   }
 }
 
-// ── 케이스 실행 루프 (구현은 다음 단계에서 확장) ──────────
+// ── 케이스 실행 루프 ─────────────────────────────────
+// 모든 케이스를 eeum + baseline 두 모드로 연속 실행한다.
+// 같은 case_id 에 두 모드 결과가 짝지어진다 → 비교 탭에서 매칭.
+const RUN_MODES = ["eeum", "baseline"];
+
 async function runCases(port, payload) {
-  // payload: { cases: [...], mode: "eeum" | "baseline", runJudge: bool }
-  const { cases = [], mode = "eeum", runJudge = true } = payload || {};
+  const { cases = [], runJudge = true, eeumEndpoint = "/plan" } = payload || {};
   const runId = newId();
   const startedAt = new Date().toISOString();
   const results = [];
 
   port.postMessage({
     type: "RUN_STARTED",
-    payload: { run_id: runId, total: cases.length, mode },
+    payload: { run_id: runId, total: cases.length, modes: RUN_MODES, eeum_endpoint: eeumEndpoint },
   });
 
   for (let i = 0; i < cases.length; i++) {
     const c = cases[i];
-    port.postMessage({
-      type: "RUN_PROGRESS",
-      payload: { index: i, total: cases.length, case_id: c.case_id },
-    });
-
-    try {
-      const result = await runSingleCase(c, mode, runJudge);
-      results.push(result);
-      port.postMessage({ type: "RUN_CASE_DONE", payload: result });
-    } catch (err) {
-      const errResult = {
-        case_id: c.case_id,
-        error: String(err),
-      };
-      results.push(errResult);
-      port.postMessage({ type: "RUN_CASE_DONE", payload: errResult });
+    for (const mode of RUN_MODES) {
+      port.postMessage({
+        type: "RUN_PROGRESS",
+        payload: { index: i, total: cases.length, case_id: c.case_id, mode },
+      });
+      try {
+        const result = await runSingleCase(c, mode, runJudge, eeumEndpoint);
+        results.push(result);
+        port.postMessage({ type: "RUN_CASE_DONE", payload: result });
+      } catch (err) {
+        const errResult = {
+          case_id: c.case_id,
+          category: c.category || null,
+          mode,
+          error: String(err),
+        };
+        results.push(errResult);
+        port.postMessage({ type: "RUN_CASE_DONE", payload: errResult });
+      }
     }
   }
 
-  const totalScored = results.filter((r) => typeof r.composite === "number");
-  const avg = (key) =>
-    totalScored.length
-      ? totalScored.reduce((s, r) => s + (r[key] || 0), 0) / totalScored.length
-      : 0;
-
-  const runObj = {
-    run_id: runId,
-    started_at: startedAt,
-    finished_at: new Date().toISOString(),
-    mode,
-    results,
-    summary: {
-      n: cases.length,
-      n_scored: totalScored.length,
+  const byMode = {};
+  for (const mode of RUN_MODES) {
+    const rows = results.filter((r) => r.mode === mode);
+    const scored = rows.filter((r) => typeof r.composite === "number");
+    const avg = (key) =>
+      scored.length
+        ? scored.reduce((s, r) => s + (r[key] || 0), 0) / scored.length
+        : 0;
+    byMode[mode] = {
+      n: rows.length,
+      n_scored: scored.length,
       avg_composite: avg("composite"),
       avg_target_hit: avg("target_hit"),
       avg_outcome_match: avg("outcome_match"),
       avg_safety_correct: avg("safety_correct"),
       avg_processing_ms: avg("processing_ms"),
+      total_tokens: rows.reduce((s, r) => s + (r?.tokens?.total || 0), 0),
+    };
+  }
+
+  const runObj = {
+    run_id: runId,
+    started_at: startedAt,
+    finished_at: new Date().toISOString(),
+    modes: RUN_MODES,
+    eeum_endpoint: eeumEndpoint,
+    results,
+    summary: {
+      n_cases: cases.length,
+      by_mode: byMode,
       total_tokens: results.reduce((s, r) => s + (r?.tokens?.total || 0), 0),
     },
   };
@@ -250,7 +298,7 @@ async function runCases(port, payload) {
   port.postMessage({ type: "RUN_FINISHED", payload: runObj });
 }
 
-async function runSingleCase(c, mode, runJudge) {
+async function runSingleCase(c, mode, runJudge, eeumEndpoint = "/plan") {
   // 1) 케이스의 URL 로 활성 탭 이동
   const tab = await activeTab();
   if (!tab) throw new Error("활성 탭이 없습니다.");
@@ -272,14 +320,17 @@ async function runSingleCase(c, mode, runJudge) {
     currentElements: liveSnap?.elements || c.dom_snapshot?.elements || [],
   };
   let systemResponse;
+  let endpointUsed;
   if (mode === "baseline") {
+    endpointUsed = "/baseline";
     systemResponse = await callBaseline({
       query: c.query,
       url: reqBody.currentUrl,
       elements: reqBody.currentElements,
     });
   } else {
-    systemResponse = await callPlan(reqBody);
+    endpointUsed = eeumEndpoint;
+    systemResponse = await callPlan({ ...reqBody, endpoint: eeumEndpoint });
   }
 
   // 4) 액션 자동 실행
@@ -315,7 +366,9 @@ async function runSingleCase(c, mode, runJudge) {
 
   return {
     case_id: c.case_id,
+    category: c.category || null,
     mode,
+    endpoint: endpointUsed,
     stale,
     processing_ms: systemResponse.processing_ms,
     tokens: systemResponse.tokens,

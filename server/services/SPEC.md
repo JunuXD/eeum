@@ -21,11 +21,12 @@
 - `plan_actions_strict(query, url, elements, max_elements=50, history=None) -> dict` — STRICT_SYSTEM_PROMPT 만. site_rules / few-shot 미사용
 - `BASE_SYSTEM_PROMPT` / `STRICT_SYSTEM_PROMPT` — 상수. S1~S4 + R1~R9
 
-## `baseline.py` — capstone 동치 단일 호출
-- `plan(query, url, elements, history=None) -> dict` — `{explanation, actions, needs_more_elements, elements_used}`. capstone `buildSystemPrompt` 그대로
+## `baseline.py` — 단일 LLM 호출 (벤치 비교용)
+- `plan(query, url, elements, history=None) -> dict` — `{explanation, actions, needs_more_elements, elements_used}`. RAG/그래프/safety 없음, 시스템 프롬프트는 한국어 원문 고정
 
 ## `judge.py` — LLM-as-judge 채점
 - `judge(query, ground_truth, system_response, post_dom_summary) -> dict` — `{target_hit, outcome_match, safety_correct, composite, reasoning}`. target_hit / safety_correct 는 코드 결정, outcome_match 만 LLM
+- 모델은 `settings.judge_model` (기본 `gpt-4.1-nano`) — `CHAT_MODEL` 과 분리. 환경변수 `JUDGE_MODEL` 로 override
 
 ## `safety.py` — 결정적 안전 게이트 (`/plan` 후처리)
 - `is_dangerous_target(el: DomElement) -> bool` — button/a 텍스트에 S1 키워드(발급/신청/결제/...) 포함

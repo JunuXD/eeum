@@ -77,7 +77,7 @@ DOM ready 후 module 패턴.
 - 메시지 렌더링 (assistant/action/wait/error/complete 버블)
 - 진행률 바, 입력창, 빠른 칩
 - 헤더 버튼: 대화 내역, 세션 초기화, 설정
-- 설정 패널: 엔드포인트 드랍다운 (`planning_endpoint` storage 키) + DB stats/reset
+- 설정 패널: 엔드포인트 드랍다운 (`planning_endpoint` storage 키) + DB stats (read-only). DB reset 은 관리자 익스텐션 "DB" 탭으로 분리됨
 - 대화 내역: `POST /conversations/sessions` → 리스트 → 클릭 시 메시지 로드
 
 ### chrome.storage.local 키

@@ -218,6 +218,21 @@ button.danger { background: var(--danger); color: white; border-color: var(--dan
 .score-pill.bad  { background: rgba(225,90,90,0.18); color: var(--danger); }
 .score-pill.stale { background: rgba(138,146,160,0.18); color: var(--fg-dim); }
 
+.mode-tag {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.3px;
+  margin-right: 6px;
+  text-transform: uppercase;
+  background: var(--bg-elev);
+  color: var(--fg-dim);
+}
+.mode-tag.mode-eeum { background: rgba(74,144,217,0.2); color: var(--primary); }
+.mode-tag.mode-baseline { background: rgba(240,165,0,0.18); color: var(--warn); }
+
 #dashboard-summary, #dashboard-by-mode, #dashboard-by-tag {
   margin-top: 14px;
   padding: 10px;

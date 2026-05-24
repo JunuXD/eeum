@@ -11,7 +11,8 @@
 | `server/services/` | `server/services/SPEC.md` | 서비스 모듈 공개 함수 signature + 한 줄 설명 |
 | `server/routers/` | `server/routers/SPEC.md` | FastAPI 엔드포인트 + 헬퍼 |
 | `extension/` | `extension/SPEC.md` | 사용자 익스텐션 JS (background/content/sidebar) |
-| `benchmark-extension/` | `benchmark-extension/SPEC.md` | 관리자 익스텐션 JS (background/content/lib/views/panel) |
+| `benchmark-extension/` | `benchmark-extension/SPEC.md` | 관리자 익스텐션 JS (background/content/lib/views/panel). DB stats/reset 포함 |
+| `bench-viewer/` | — | 정적 결과 시각화 페이지 (`index.html` 을 브라우저에서 직접 열어 사용) |
 
 전체 구조·실행법은 [`README.md`](./README.md), 원래 설계 명세는 [`spec.md`](./spec.md).
 
@@ -42,7 +43,7 @@ private (`_` prefix) 함수와 한 모듈 내부에서만 쓰는 helper 는 SPEC
 
 핵심 엔드포인트:
 - `/plan`, `/plan/strict` — LLM 풀 파이프라인 (site_rules + few-shot + safety)
-- `/baseline` — capstone 동치 단일 LLM (벤치 비교 대상)
+- `/baseline` — 단일 LLM 호출 (벤치 비교 대상)
 - `/query` — Qdrant + Neo4j shortestPath (사이트 간 경로 검색)
 - `/judge` — LLM-as-judge 채점 (judge_tokens 별도)
 - `/dom/check`, `/dom/upload` — DB 채우기
@@ -57,7 +58,8 @@ DB 사용 현황:
 
 - `processing_ms` / `tokens` 는 모든 신규 응답 스키마에 들어가야 함 (judge 만 `judge_tokens`)
 - 라우트 진입점마다 `metrics.start()` 한 번 부르고 응답에 `metrics.snapshot()` 으로 마무리
-- 메인 익스텐션에는 **explore 토글·서버 URL override 가 없다** (둘 다 관리자 익스텐션으로 이동)
+- 메인 익스텐션에는 **explore 토글·서버 URL override·DB reset 이 없다** (모두 관리자 익스텐션으로 이동). DB stats 표시는 메인에도 남아 있음
+- 결과 시각화는 익스텐션 안이 아니라 `bench-viewer/index.html` (정적 페이지) 에서 함
 - `state_id = "{url}|{dom_hash[:8]}"` — `dom_hash` 는 안정 시그너처 (id/aria_label/name/짧고 숫자 없는 텍스트만)
 - 벤치 익스텐션은 ESM service worker (`"type": "module"`) — content script 는 classic
 - chrome.downloads + data URL 로 저장 (chrome.downloads 권한 + `~/Downloads/eeum-bench/`)

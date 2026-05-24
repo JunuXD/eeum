@@ -70,13 +70,13 @@
       <div class="settings-inner">
         <h3>플래닝 엔드포인트</h3>
         <p class="settings-hint">
-          사이드패널 입력이 보내질 서버 엔드포인트. 기본값은 <code>/plan</code>(자동 실행 + 안전 게이트).
+          자연어 입력을 어느 엔드포인트로 보낼지 선택. 일상 사용은 <code>/plan</code> 권장.
         </p>
         <div class="input-group">
           <select id="endpoint-select">
-            <option value="/plan">POST /plan — 자동 실행 + 안전 게이트 (기본)</option>
-            <option value="/plan/strict">POST /plan/strict — 모든 액션 사용자 확인</option>
-            <option value="/query">POST /query — 임베딩 + 그래프 (레거시)</option>
+            <option value="/plan">/plan (기본) — site_rules + few-shot. 위험 액션만 사용자 확인</option>
+            <option value="/plan/strict">/plan/strict — 모든 click·type·select 를 사용자 확인으로 위임</option>
+            <option value="/query">/query — Qdrant + Neo4j 경로 탐색. DB 사전 적재 필요 (실험중)</option>
           </select>
         </div>
         <div class="settings-actions">
@@ -91,7 +91,6 @@
         <p id="db-stats" class="settings-hint">로딩 중…</p>
         <div class="settings-actions">
           <button id="refresh-stats-btn" class="btn-secondary">새로고침</button>
-          <button id="reset-db-btn" class="btn-danger">DB 비우기</button>
         </div>
         <p id="db-status" class="hidden"></p>
       </div>

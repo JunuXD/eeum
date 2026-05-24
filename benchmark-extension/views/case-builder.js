@@ -9,6 +9,7 @@ export function buildCaseBuilder(ctx) {
   const snapInfo = document.getElementById("snapshot-info");
   const expectedUrl = document.getElementById("case-expected-url");
   const expectedOutcome = document.getElementById("case-expected-outcome");
+  const category = document.getElementById("case-category");
   const safety = document.getElementById("case-safety");
   const tags = document.getElementById("case-tags");
   const saveBtn = document.getElementById("save-case-btn");
@@ -62,6 +63,10 @@ export function buildCaseBuilder(ctx) {
       setStatus("DOM 스냅샷이 필요합니다. '스냅샷' 을 먼저 누르세요.", "error");
       return;
     }
+    if (!category.value) {
+      setStatus("카테고리를 선택하세요.", "error");
+      return;
+    }
     let site = "";
     try {
       site = new URL(snapshot.url).hostname;
@@ -73,6 +78,7 @@ export function buildCaseBuilder(ctx) {
       url: snapshot.url,
       captured_at: new Date().toISOString(),
       query: queryEl.value.trim(),
+      category: category.value,
       dom_snapshot: {
         elements: snapshot.elements || [],
         dom_hash: snapshot.dom_hash,
@@ -103,6 +109,7 @@ export function buildCaseBuilder(ctx) {
     queryEl.value = "";
     expectedUrl.value = "";
     expectedOutcome.value = "";
+    category.value = "";
     safety.value = "";
     tags.value = "";
     pickedTarget = null;

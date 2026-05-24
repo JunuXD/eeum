@@ -55,7 +55,7 @@ async function registerKnownSession(session_id) {
 // ── 플래닝 엔드포인트 선택 ─────────────────────────────────
 // /plan       — 자동 실행 + 안전 게이트 (기본)
 // /plan/strict — 모든 액션 사용자 위임 (await_*)
-// /query      — 임베딩 + 그래프 기반 레거시
+// /query      — Qdrant + Neo4j 경로 탐색 (DB 사전 적재 필요, 실험중)
 const DEFAULT_ENDPOINT = "/plan";
 const VALID_ENDPOINTS = new Set(["/plan", "/plan/strict", "/query"]);
 
@@ -253,7 +253,7 @@ async function callPlan(query, snapshot) {
   const endpoint = await getPlanningEndpoint();
 
   if (endpoint === "/query") {
-    // 레거시: QueryResponse → 통일된 plan 형식으로 어댑트.
+    // QueryResponse → 통일된 plan 형식으로 어댑트.
     // 모든 클릭은 await_click 으로 위임(자동 클릭 안 함).
     const data = await postJSON("/query", {
       session_id: sess.session_id,
@@ -618,18 +618,6 @@ chrome.runtime.onConnect.addListener((port) => {
       } catch (err) {
         port.postMessage({
           type: "DB_STATS_RESULT",
-          payload: { error: String(err.message || err) },
-        });
-      }
-    } else if (msg.type === "DB_RESET") {
-      try {
-        const baseUrl = await getServerUrl();
-        const res = await fetch(`${baseUrl}/admin/reset`, { method: "POST" });
-        const data = await res.json();
-        port.postMessage({ type: "DB_RESET_RESULT", payload: data });
-      } catch (err) {
-        port.postMessage({
-          type: "DB_RESET_RESULT",
           payload: { error: String(err.message || err) },
         });
       }

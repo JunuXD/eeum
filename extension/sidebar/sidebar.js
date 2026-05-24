@@ -138,16 +138,6 @@
         break;
       }
 
-      case "DB_RESET_RESULT": {
-        const d = msg.payload || {};
-        if (d.error) {
-          flashDbStatus(`실패: ${d.error}`, "error");
-        } else {
-          flashDbStatus("✅ 비웠습니다", "ok");
-          refreshStats();
-        }
-        break;
-      }
     }
   }
 
@@ -438,18 +428,9 @@
     endpointStatus.classList.remove("hidden");
   }
 
-  // ── 2) DB 통계 + 리셋 ────────────────────────
+  // ── 2) DB 통계 (리셋은 관리자 익스텐션으로 이동) ─────
   const dbStatsEl = document.getElementById("db-stats");
   const refreshStatsBtn = document.getElementById("refresh-stats-btn");
-  const resetDbBtn = document.getElementById("reset-db-btn");
-  const dbStatus = document.getElementById("db-status");
-
-  function flashDbStatus(text, kind) {
-    dbStatus.textContent = text;
-    dbStatus.style.color =
-      kind === "error" ? "#e53935" : kind === "warn" ? "#f0a500" : "#43a047";
-    dbStatus.classList.remove("hidden");
-  }
 
   function refreshStats() {
     dbStatsEl.textContent = "로딩 중…";
@@ -461,15 +442,6 @@
   }
 
   refreshStatsBtn.addEventListener("click", refreshStats);
-
-  resetDbBtn.addEventListener("click", () => {
-    const ok = confirm(
-      "Qdrant 포인트와 Neo4j 노드/엣지를 모두 비웁니다. 계속할까요?"
-    );
-    if (!ok) return;
-    flashDbStatus("DB 비우는 중…", "warn");
-    if (port) port.postMessage({ type: "DB_RESET" });
-  });
 
   // ── 메시지 렌더링 ──────────────────────────────────────────
   const messagesEl = document.getElementById("messages");

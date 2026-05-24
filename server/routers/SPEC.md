@@ -20,7 +20,7 @@
   - `_same_site(url_a, url_b) -> bool`
 
 ## `baseline.py`
-- `POST /baseline` → `BaselineResponse` — capstone 동치. `baseline.plan` 호출 + index→xpath 변환만. safety 없음
+- `POST /baseline` → `BaselineResponse` — 단일 LLM 호출 (RAG/그래프/safety 없음). `baseline.plan` 호출 + index→xpath 변환만
 
 ## `judge.py`
 - `POST /judge` → `JudgeResponse` — `judge.judge` 호출. **judge_tokens** 필드로 토큰 격리 (시스템 metrics 와 분리)

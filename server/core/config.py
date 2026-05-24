@@ -8,6 +8,10 @@ class Settings(BaseSettings):
     embedding_model: str = "text-embedding-3-small"
     embedding_dim: int = 1536
     chat_model: str = "gpt-4o-mini"
+    # judge 는 chat 보다 약하고 저렴한 모델로 분리해서 토큰 비용을 줄임.
+    # gpt-4.1-nano: non-reasoning + 가장 저렴. judge 단순 채점에 충분.
+    # 필요 시 .env 에서 JUDGE_MODEL=... 로 override.
+    judge_model: str = "gpt-4.1-nano"
 
     qdrant_url: str = "http://qdrant:6333"
     qdrant_collection: str = "dom_elements"

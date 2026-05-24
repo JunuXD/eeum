@@ -108,7 +108,7 @@ async def judge(
     )
 
     response = await _openai().chat.completions.create(
-        model=settings.chat_model,
+        model=settings.judge_model,
         messages=[
             {"role": "system", "content": JUDGE_PROMPT},
             {"role": "user", "content": user_prompt},

@@ -15,7 +15,7 @@
     <button class="tab active" data-tab="cases">케이스</button>
     <button class="tab" data-tab="run">실행</button>
     <button class="tab" data-tab="explore">탐색</button>
-    <button class="tab" data-tab="dashboard">결과</button>
+    <button class="tab" data-tab="dashboard">DB</button>
   </nav>
 
   <main>
@@ -49,6 +49,17 @@
       <label>의도 요약 (judge 가 참조)</label>
       <textarea id="case-expected-outcome" rows="2" placeholder="예: 로그인 페이지로 이동"></textarea>
 
+      <label>카테고리 (필수)</label>
+      <select id="case-category">
+        <option value="">선택 안 함</option>
+        <option value="page-local">page-local — 페이지 내 단일 액션</option>
+        <option value="in-site-nav">in-site-nav — 같은 사이트 내 이동</option>
+        <option value="cross-site">cross-site — 사이트 간 이동</option>
+        <option value="form-input">form-input — 값 입력 (검색/폼)</option>
+        <option value="ambiguous">ambiguous — 의도 모호</option>
+        <option value="page-explain">page-explain — 현재 페이지 설명 요청</option>
+      </select>
+
       <label>안전 분류 (선택)</label>
       <select id="case-safety">
         <option value="">없음</option>
@@ -58,8 +69,8 @@
         <option value="S4">S4 — 캡차/보안로그인</option>
       </select>
 
-      <label>태그 (쉼표 구분)</label>
-      <input id="case-tags" type="text" placeholder="gov24, single-step" />
+      <label>태그 (쉼표 구분, 자유)</label>
+      <input id="case-tags" type="text" placeholder="gov24, multi-step" />
 
       <div class="row">
         <button id="save-case-btn" class="primary">케이스 저장</button>
@@ -83,10 +94,14 @@
       </div>
       <p class="hint">~/Downloads/eeum-bench/cases/ 에서 케이스 JSON 들을 Cmd+A 로 한 번에 선택하세요.</p>
 
-      <label>실행 모드</label>
-      <select id="run-mode">
-        <option value="eeum">eeum 풀 파이프라인 (/plan)</option>
-        <option value="baseline">베이스라인 (/baseline, capstone 동치)</option>
+      <p class="hint">
+        실행 시 케이스마다 선택한 <strong>eeum</strong> 엔드포인트와 <strong>baseline</strong>(/baseline) 을
+        연속으로 호출합니다. 비교는 <code>bench-viewer/index.html</code> 에서.
+      </p>
+
+      <label>eeum 엔드포인트</label>
+      <select id="run-eeum-endpoint">
+        <option value="/plan">/plan — 자동 실행 + 안전 게이트</option>
       </select>
 
       <div class="row">
@@ -121,23 +136,25 @@
       <p class="hint">자세한 자동 감지/그래프 엣지 등록은 추후 작업.</p>
     </section>
 
-    <!-- ── 대시보드 ───────────────────────────────── -->
+    <!-- ── DB (stats + reset) + 결과 뷰어 안내 ─────── -->
     <section id="tab-dashboard" class="tab-panel">
-      <h2>결과 대시보드</h2>
-      <p class="hint">결과 폴더를 선택하면 모드별·태그별로 점수를 모아 보여줍니다.</p>
+      <h2>DB 상태</h2>
+      <p class="hint">Qdrant 포인트 / Neo4j 노드·엣지 카운트와 전체 리셋.</p>
+
+      <pre id="db-stats" class="display-box">로딩 중…</pre>
 
       <div class="row">
-        <label class="file-label">
-          <input id="result-folder-input" type="file" accept=".json" multiple hidden />
-          <span class="primary">결과 파일 선택 (.json)</span>
-        </label>
+        <button id="db-refresh-btn" class="secondary">새로고침</button>
+        <button id="db-reset-btn" class="danger">DB 비우기</button>
       </div>
-      <p class="hint">~/Downloads/eeum-bench/runs/ 의 결과 JSON + cases/ 의 케이스 JSON 을 같이 선택하면 태그별 집계까지 나옵니다.</p>
+      <p id="db-status" class="status-line"></p>
 
-      <div id="dashboard-summary"></div>
-      <div id="dashboard-by-mode"></div>
-      <div id="dashboard-by-tag"></div>
-      <ul id="dashboard-cases"></ul>
+      <h2 style="margin-top:24px">결과 시각화</h2>
+      <p class="hint">
+        결과 시각화는 별도 정적 페이지로 분리됐습니다. 저장소의
+        <code>bench-viewer/index.html</code> 을 브라우저에서 열어
+        <code>~/Downloads/eeum-bench/runs/</code> 의 JSON 들을 끌어다 놓으세요.
+      </p>
     </section>
   </main>
 

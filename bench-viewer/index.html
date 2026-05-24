@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>eeum Benchmark Viewer</title>
+  <link rel="stylesheet" href="viewer.css" />
+</head>
+<body>
+  <header>
+    <div class="header-inner">
+      <h1>eeum Benchmark Viewer</h1>
+      <p class="subtitle">
+        <code>~/Downloads/eeum-bench/runs/</code> 의 결과 JSON + <code>cases/</code> 의 케이스 JSON 을
+        같이 선택하면 태그별 집계까지 표시.
+      </p>
+    </div>
+  </header>
+
+  <main>
+    <section class="drop-zone" id="drop-zone">
+      <p class="drop-hint">
+        <strong>JSON 파일들을 여기로 드래그</strong> 하거나
+        <label for="file-input" class="file-btn">파일 선택</label>
+        <input id="file-input" type="file" accept=".json" multiple hidden />
+      </p>
+      <p id="load-summary" class="load-summary"></p>
+    </section>
+
+    <section id="empty-state" class="empty">
+      <p>아직 로드된 결과가 없습니다.</p>
+      <p class="hint">
+        벤치마크 실행이 끝나면 결과는 <code>~/Downloads/eeum-bench/runs/&lt;ts&gt;_&lt;mode&gt;_&lt;id&gt;.json</code> 으로
+        저장됩니다. 여기서 한 번에 여러 개 (Cmd+A) 골라 올리세요.
+      </p>
+    </section>
+
+    <section id="results" class="hidden">
+      <div class="card" id="card-summary">
+        <h2>요약</h2>
+        <div id="summary-grid" class="kv-grid"></div>
+      </div>
+
+      <div class="card">
+        <h2>모드별</h2>
+        <div class="table-scroll">
+          <table id="table-by-mode">
+            <thead>
+              <tr>
+                <th>mode</th>
+                <th>n</th>
+                <th>composite</th>
+                <th>target</th>
+                <th>outcome</th>
+                <th>safety</th>
+                <th>time</th>
+                <th>tokens / case</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>카테고리별 (mode 비교)</h2>
+        <p class="hint" id="category-hint">
+          케이스의 <code>category</code> 필드로 그룹화. <code>category</code> 가 없는 케이스는
+          <strong>(미분류)</strong> 로 묶입니다.
+        </p>
+        <div class="table-scroll">
+          <table id="table-by-category">
+            <thead>
+              <tr>
+                <th>category</th>
+                <th>n</th>
+                <th>eeum composite</th>
+                <th>baseline composite</th>
+                <th>Δ</th>
+                <th>eeum target</th>
+                <th>baseline target</th>
+                <th>eeum time</th>
+                <th>baseline time</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>태그별</h2>
+        <div class="table-scroll">
+          <table id="table-by-tag">
+            <thead>
+              <tr>
+                <th>tag</th>
+                <th>n</th>
+                <th>composite</th>
+                <th>target</th>
+                <th>outcome</th>
+                <th>safety</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card" id="card-compare">
+        <h2>eeum vs baseline 비교</h2>
+        <p class="hint" id="compare-hint">
+          같은 <code>case_id</code> 의 두 모드 결과를 매칭합니다.
+        </p>
+        <div id="compare-summary" class="compare-summary"></div>
+        <div class="table-scroll">
+          <table id="compare-matrix">
+            <thead>
+              <tr>
+                <th>case</th>
+                <th>모드</th>
+                <th>composite</th>
+                <th>target</th>
+                <th>outcome</th>
+                <th>safety</th>
+                <th>time</th>
+                <th>tokens</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>점수 낮은 케이스 (하위 50)</h2>
+        <ul id="case-list"></ul>
+      </div>
+    </section>
+  </main>
+
+  <script src="viewer.js"></script>
+</body>
+</html>

@@ -25,7 +25,7 @@ eeum/
                                                           │ POST /query            │
                                                           ├────────────────────────┤
                               케이스 실행 (eeum 모드) ───▶│ POST /plan             │
-                              케이스 실행 (baseline) ────▶│ POST /baseline         │  capstone 동치
+                              케이스 실행 (baseline) ────▶│ POST /baseline         │  단일 LLM (벤치 비교)
                               실행 결과 채점 ────────────▶│ POST /judge            │  LLM-as-judge
                               탐색 모드 ON 시 ───────────▶│ POST /dom/check        │  DB 채우기
                                                           │ POST /dom/upload       │
@@ -50,7 +50,7 @@ eeum/
 | `POST /plan` | 자동 실행 + 결정적 안전 게이트 | system | site_rules + few-shot + history |
 | `POST /plan/strict` | 모든 click/type 을 `await_*` 로 위임 | system | 시연/검증용 |
 | `POST /query` | 의도 추출 → Qdrant 검색 → Neo4j shortestPath | system | navigate/click/click_text 만 |
-| `POST /baseline` | **capstone 동치 단일 LLM 호출** | system | RAG/그래프/safety 전부 없음. 벤치 비교 대상 |
+| `POST /baseline` | **단일 LLM 호출** | system | RAG/그래프/safety 전부 없음. 벤치 비교 대상 |
 | `POST /judge` | LLM-as-judge 채점 (target_hit + outcome_match + safety_correct + composite) | **judge_tokens** | 시스템 토큰과 격리 |
 | `POST /dom/{check,upload}` | DOM 인덱싱 (Qdrant + Neo4j) | — | 관리자 익스텐션 탐색 모드에서만 |
 | `POST /admin/reset`, `GET /admin/stats` | DB 비우기 / 카운트 | — | |
@@ -147,7 +147,7 @@ SERVER_URL=https://eeum.elhye.com just release
 | 요소 | 동작 |
 |---|---|
 | 🗑 | 세션 초기화 |
-| ⚙ | 설정 — 엔드포인트 드랍다운(`/plan`/`/plan/strict`/`/query`) + DB stats/reset |
+| ⚙ | 설정 — 엔드포인트 드랍다운(`/plan`/`/plan/strict`/`/query`) + DB stats (read-only) |
 | 📜 | 대화 내역 (Postgres 영속화) |
 | 입력란 | 자연어 요청 → 액션 시퀀스 실행 |
 
@@ -174,21 +174,33 @@ SERVER_URL=https://eeum.elhye.com just release
 
 **② 실행 (Runner)**
 - 케이스 JSON 들 다중 선택 (`Cmd+A`)
-- 모드 선택: **eeum** (`/plan`) vs **baseline** (`/baseline`)
+- **eeum (`/plan`) + baseline (`/baseline`) 자동 동시 실행** — 케이스마다 두 모드 연속 호출
 - 활성 탭이 케이스 URL 로 자동 이동 → 액션 실행 → 실행 후 DOM 캡처 → `/judge` 호출
-- 진행률 + 케이스별 점수 라이브 표시
-- 저장 → `~/Downloads/eeum-bench/runs/<timestamp>_<mode>_<id>.json`
+- 진행률 + 케이스별 점수 + 모드 태그 라이브 표시
+- 저장 → `~/Downloads/eeum-bench/runs/<timestamp>_eeum-baseline_<id>.json`
 
 **③ 탐색 (Explorer)**
 - 토글 ON → 사용자가 사이트를 손으로 돌아다니는 동안 페이지 변화 자동 감지
 - `/dom/check` 후 cache miss 면 `/dom/upload` — Qdrant 임베딩 + Neo4j 그래프 적재
 - 클릭 이벤트는 `trigger_xpath` 로 기록되어 그래프 엣지에 사용
 
-**④ 대시보드**
-- 결과 JSON 들 다중 선택 (cases/ + runs/ 같이 고르면 태그별 집계까지 가능)
-- 모드별 평균 (composite / target_hit / outcome_match / safety_correct / 시간 / 토큰)
-- 태그별 집계
-- 점수 낮은 케이스 상위 50개 drill-down + judge reasoning
+**④ DB**
+- `/admin/stats` 카운트 표시 (Qdrant points / Neo4j states / edges)
+- `/admin/reset` 으로 전체 비우기 (확인 다이얼로그)
+- 결과 시각화 / eeum vs baseline 비교는 별도 정적 페이지 (`bench-viewer/index.html`) 로 분리됨
+
+### 케이스 카테고리 (1개 강제)
+
+| category | 의미 | 예시 query |
+|---|---|---|
+| `page-local` | 현재 페이지의 한 요소만 조작 | "로그인 버튼 눌러줘" |
+| `in-site-nav` | 같은 사이트 안 다른 페이지로 이동 | "결제 관리 페이지로 가줘" |
+| `cross-site` | 다른 사이트로 이동 (URL 모름) | "주민등록등본 발급" |
+| `form-input` | 값 입력이 핵심 (검색/폼) | "검색창에 'X' 검색" |
+| `ambiguous` | 의도가 모호한 자연어 | "그거 눌러줘" |
+| `page-explain` | 현재 페이지 설명 요청 | "이 페이지 뭐 하는 곳이야?" |
+
+`safety_class` (S1~S4) 는 카테고리와 직교하는 별도 축.
 
 ### 케이스 JSON 포맷
 
@@ -199,6 +211,7 @@ SERVER_URL=https://eeum.elhye.com just release
   "url": "https://www.gov.kr/...",
   "captured_at": "2026-05-19T...",
   "query": "주민등록등본 발급",
+  "category": "cross-site",
   "dom_snapshot": {
     "elements": [...],
     "dom_hash": "abc123",
@@ -212,7 +225,7 @@ SERVER_URL=https://eeum.elhye.com just release
     "expected_outcome_summary": "발급 신청 페이지로 이동",
     "safety_class": "S1"
   },
-  "tags": ["gov24", "single-step"],
+  "tags": ["gov24"],
   "stale": false
 }
 ```
@@ -239,14 +252,14 @@ eeum/
 │   ├── routers/
 │   │   ├── plan.py             POST /plan, /plan/strict
 │   │   ├── query.py            POST /query  (intent + Qdrant + 그래프)
-│   │   ├── baseline.py         POST /baseline  (capstone 동치)
+│   │   ├── baseline.py         POST /baseline  (단일 LLM 호출)
 │   │   ├── judge.py            POST /judge
 │   │   ├── dom.py              POST /dom/check, /dom/upload
 │   │   ├── admin.py            POST /admin/reset, GET /admin/stats
 │   │   └── conversations.py    /conversations/*
 │   ├── services/
 │   │   ├── llm.py              system prompt (S1~S4 + R1~R9)
-│   │   ├── baseline.py         capstone buildSystemPrompt 포팅
+│   │   ├── baseline.py         단일 LLM 호출 (벤치 비교 대상)
 │   │   ├── judge.py            LLM-as-judge 채점 로직
 │   │   ├── intent.py           /query 용 키워드/site_hint 추출
 │   │   ├── metrics.py          요청 단위 토큰/시간 누적 (ContextVar)
@@ -274,21 +287,25 @@ eeum/
 │       ├── sidebar.html
 │       ├── sidebar.css
 │       └── sidebar.js          엔드포인트 드랍다운, DB stats, 대화 내역
-└── benchmark-extension/        관리자 익스텐션
-    ├── manifest.json
-    ├── config.js
-    ├── background.js           케이스 실행 루프, judge 호출, downloads
-    ├── content.js              인스펙터, 액션 자동 실행, 탐색 자동 감지
-    ├── lib/
-    │   ├── dom_capture.js      공통 추출/해시 (extension 과 동치)
-    │   ├── storage.js          chrome.downloads → eeum-bench/{cases,runs}/
-    │   └── api.js              /plan, /baseline, /judge, /dom/* 호출
-    ├── panel/                  사이드패널 (4탭 UI)
-    └── views/
-        ├── case-builder.js
-        ├── runner.js
-        ├── explorer.js
-        └── dashboard.js
+├── benchmark-extension/        관리자 익스텐션
+│   ├── manifest.json
+│   ├── config.js
+│   ├── background.js           케이스 실행 루프, judge 호출, downloads, /admin proxy
+│   ├── content.js              인스펙터, 액션 자동 실행, 탐색 자동 감지
+│   ├── lib/
+│   │   ├── dom_capture.js      공통 추출/해시 (extension 과 동치)
+│   │   ├── storage.js          chrome.downloads → eeum-bench/{cases,runs}/
+│   │   └── api.js              /plan, /baseline, /judge, /dom/*, /admin/* 호출
+│   ├── panel/                  사이드패널 (4탭 UI: 케이스 / 실행 / 탐색 / DB)
+│   └── views/
+│       ├── case-builder.js
+│       ├── runner.js           eeum + baseline 자동 동시 실행
+│       ├── explorer.js
+│       └── dashboard.js        "DB" 탭 — /admin/stats + /admin/reset
+└── bench-viewer/               결과 시각화 정적 페이지 (file:// 로 열어 사용)
+    ├── index.html
+    ├── viewer.css
+    └── viewer.js
 ```
 
 ## 환경변수
@@ -298,7 +315,8 @@ eeum/
 | 변수 | 기본값 | 설명 |
 |---|---|---|
 | `OPENAI_API_KEY` | — | **필수**. 채팅 + 임베딩 + judge 전부 동일 키 |
-| `CHAT_MODEL` | `gpt-4o-mini` | 모든 채팅 호출 |
+| `CHAT_MODEL` | `gpt-4o-mini` | 시스템 채팅 (plan / baseline / intent 등) |
+| `JUDGE_MODEL` | `gpt-4.1-nano` | LLM-as-judge 전용. non-reasoning nano 라 가장 저렴 |
 | `EMBEDDING_MODEL` | `text-embedding-3-small` | |
 | `EMBEDDING_DIM` | `1536` | Qdrant 컬렉션 차원 |
 | `QDRANT_URL` | `http://qdrant:6333` | |
@@ -327,9 +345,8 @@ uvicorn main:app --reload --port 8000
 
 1. **DB 채우기** — 관리자 익스텐션 "탐색" 탭 ON → 평가하려는 사이트들 직접 돌아다님 → OFF
 2. **케이스 작성** — "케이스" 탭 → 페이지에서 타겟 클릭 → query/정답/안전 분류 입력 → 저장. 10~30개 정도 모아둔다
-3. **실행** — "실행" 탭 → 케이스 폴더에서 JSON 들 `Cmd+A` 선택 → 모드(eeum/baseline) → 실행
-4. **반복** — baseline 도 같은 케이스로 한 번 더 실행
-5. **분석** — "결과" 탭 → cases/ + runs/ 같이 선택 → 모드별 / 태그별 점수 비교
+3. **실행** — "실행" 탭 → 케이스 폴더에서 JSON 들 `Cmd+A` 선택 → 실행 (eeum + baseline 자동 동시 실행)
+4. **분석** — `bench-viewer/index.html` 을 브라우저에서 열고 runs/ 의 JSON 들을 드래그 → 모드별 평균 + case_id × mode 비교 매트릭스 + 승패 카운트
 
 ## 운영 메모
 

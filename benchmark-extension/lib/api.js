@@ -22,8 +22,17 @@ async function postJSON(path, body) {
   return res.json();
 }
 
-export async function callPlan({ query, currentUrl, currentElements }) {
-  return postJSON("/plan", {
+async function getJSON(path) {
+  const res = await fetch(`${baseUrl()}${path}`);
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`${res.status} ${res.statusText} ${text.slice(0, 200)}`);
+  }
+  return res.json();
+}
+
+export async function callPlan({ endpoint = "/plan", query, currentUrl, currentElements }) {
+  return postJSON(endpoint, {
     query,
     current_url: currentUrl,
     current_elements: currentElements,
@@ -58,4 +67,12 @@ export async function callDomCheck({ stateId, url, domHash }) {
 
 export async function callDomUpload(payload) {
   return postJSON("/dom/upload", payload);
+}
+
+export async function callAdminStats() {
+  return getJSON("/admin/stats");
+}
+
+export async function callAdminReset() {
+  return postJSON("/admin/reset", {});
 }
