@@ -11,13 +11,21 @@
   - `_defer_action(action)` — strict 모드의 await_* wrapping
 
 ## `query.py`
-- `POST /query` → `QueryResponse` — intent → Qdrant top-K → Neo4j shortestPath → target + navigation_path. 404 if no match
-  - `current_elements` 동봉되고 인덱스 cold 면 즉석 upsert
-  - `site_hint` 있으면 top-30 → host filter
-  - 같은 page hit 가 있으면 우선
-- 헬퍼:
-  - `_registered_domain(url) -> str` — eTLD+1 (한국 2LD 포함: co/or/ne/ac/go/re/pe)
-  - `_same_site(url_a, url_b) -> bool`
+- `POST /query` → `QueryResponse` — **LLM 결정자 기반**. DB 는 후보를 만들고 LLM (`query_llm.decide`) 이 최종 target + navigation_path + reasoning + resolution + notice 작성. LLM 실패 시 결정적 fallback (`_build_deterministic`).
+  - 의도 계층: `intent.extract` → `site_rules.lookup_direct_service` (정확 매칭 시 override) → 검색 약하고 (best_score < 0.55) hint 없을 때 `official_site.lookup` (Wikidata)
+  - Qdrant top-30 → 룰 boost re-rank → top-5 후보로 LLM 에 입력
+  - re-rank boost: aria_match +0.30, tag_actionable +0.05, same_domain +0.15, same_state +0.10, path_keyword +0.05
+  - top 1~2 후보에 대해 `graph.shortest_path` 미리 조회 → LLM 컨텍스트
+  - `current_elements` 동봉되고 인덱스 cold 면 즉석 upsert (auth meta 포함)
+  - 404: 후보도 fallback_url 도 없을 때만
+  - `resolution`: `same_page` / `graph_path` / `find_link` / `direct_navigate` / `official_lookup` / `needs_clarification`
+  - **intent 가 ambiguous=true 면** 검색·LLM 결정자 건너뛰고 `needs_clarification` 응답 즉시 반환 (notice = 사용자에게 다시 물을 한 줄)
+- 핵심 함수:
+  - `_build_from_llm(decision, candidates, ...)` — LLM JSON → QueryResponse. target_index 검증, 액션 Pydantic 파싱
+  - `_build_deterministic(...)` — LLM 호출 실패 시 폴백. 룰 기반 target 선택 + nav path + auth notice
+  - `_parse_action(raw) -> NavigationStep | None` — 액션 dict → typed Pydantic (환각 방지)
+  - `_auth_notice_and_wait(meta, url) -> (notice, wait_for_user|None)`
+- 헬퍼: `_registered_domain`, `_same_site`, `_hostname`, `_boost`, `_to_target`, `_find_link_to`
 
 ## `baseline.py`
 - `POST /baseline` → `BaselineResponse` — 단일 LLM 호출 (RAG/그래프/safety 없음). `baseline.plan` 호출 + index→xpath 변환만
@@ -27,7 +35,7 @@
 
 ## `dom.py` (prefix `/dom`)
 - `POST /dom/check` → `DomCheckResponse` — Neo4j `State` 노드 존재 여부 → `cache_miss` bool
-- `POST /dom/upload` → `DomUploadResponse` — 요소 임베딩 → Qdrant upsert + Neo4j upsert_state + (referrer 있으면) add_edge
+- `POST /dom/upload` → `DomUploadResponse` — `auth.detect` → 요소 임베딩 → Qdrant upsert + Neo4j upsert_state (auth 메타 포함) + (referrer 있으면) add_edge
 
 ## `admin.py` (prefix `/admin`)
 - `POST /admin/reset` → dict — Qdrant 컬렉션 드롭&재생성 + Neo4j 전체 DETACH DELETE. 세션/대화는 보존

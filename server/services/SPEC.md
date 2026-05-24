@@ -13,8 +13,16 @@
 - `embed_one(text: str) -> list[float]` — 1건 wrapper
 - `element_text(tag, xpath, aria_label, text) -> str` — DOM 요소 → 임베딩 입력 텍스트. xpath 는 제외
 
-## `intent.py` — `/query` 키워드 추출
-- `extract(query: str) -> dict` — `{keyword: str, site_hint: str|None}`. 짧은 chat 호출(temp=0). JSON 실패 시 query 그대로 반환
+## `intent.py` — `/query` 키워드 추출 + 모호도 판정
+- `extract(query: str) -> dict` — `{keyword, site_hint, value, ambiguous, clarifying_question}`. 짧은 chat 호출(temp=0).
+  - `value`: 검색/입력 의도 시 사용자가 입력하려는 값 (form-input)
+  - `ambiguous=true` + `clarifying_question`: 지시 대명사뿐 / 단어 하나로 의도 광범위 / 사이트 후보 다수 / 동작 미정 등일 때. `/query` 가 이 경우 검색 건너뛰고 재질문 응답 (resolution=needs_clarification)
+  - JSON 실패 시 query 그대로 반환 (ambiguous=False)
+
+## `query_llm.py` — `/query` 최종 결정자 (LLM 1회)
+- `decide(*, query, keyword, value, site_hint, candidates, graph_hops, current_url, current_state_id, current_elements, direct_url, used_direct, used_official) -> dict` — LLM 에 후보 리스트 + 그래프 hops + 현재 페이지 elements + fallback_url 컨텍스트를 주고 JSON 한 덩어리로 결정 받음. 응답: `{target_index, navigation_path, reasoning, resolution, notice}`
+- 환각 방지: `target_index` 는 후보 인덱스 한정, click(_text) xpath/text 는 graph_hops 또는 current_page.elements 의 값에서만 골라쓰도록 system prompt 명시
+- JSON 파싱/검증 실패 시 caller (query.py) 가 결정적 fallback 으로 자동 전환
 
 ## `llm.py` — `/plan` 계열 메인 LLM 호출
 - `plan_actions(query, url, elements, max_elements=50, history=None) -> dict` — 풀 파이프라인: element_ranker → few-shot → site_rules → official_hint → chat. 결과에 `elements_used` 같이 반환
@@ -27,6 +35,12 @@
 ## `judge.py` — LLM-as-judge 채점
 - `judge(query, ground_truth, system_response, post_dom_summary) -> dict` — `{target_hit, outcome_match, safety_correct, composite, reasoning}`. target_hit / safety_correct 는 코드 결정, outcome_match 만 LLM
 - 모델은 `settings.judge_model` (기본 `gpt-4.1-nano`) — `CHAT_MODEL` 과 분리. 환경변수 `JUDGE_MODEL` 로 override
+
+## `auth.py` — 페이지 로그인 메타 휴리스틱
+- `detect(url, elements) -> {is_login_page: bool, requires_auth: bool}`
+  - `is_login_page`: URL 에 `/login`/`/signin` 등 OR `<input type=password>` + 짧은 폼(≤12) + 로그인 키워드 1+
+  - `requires_auth`: URL path 가 `/mypage`/`/account`/`/cart`/`/orders` 등 패턴. 로그인 페이지 자체는 False
+- `/dom/upload` 와 `/query` cold-start 인덱싱 양쪽에서 호출 → Qdrant payload + Neo4j State 노드 속성으로 저장
 
 ## `safety.py` — 결정적 안전 게이트 (`/plan` 후처리)
 - `is_dangerous_target(el: DomElement) -> bool` — button/a 텍스트에 S1 키워드(발급/신청/결제/...) 포함
@@ -54,14 +68,14 @@
 
 ## `vector_store.py` — Qdrant
 - `ensure_collection() -> None` — startup. 컬렉션 없으면 생성 (cosine, dim 1536, payload index `state_id`)
-- `upsert_elements(state_id, url, dom_hash, elements_with_vectors) -> int` — 같은 state_id 기존 포인트 삭제 후 재적재. 반환: 적재 수
+- `upsert_elements(state_id, url, dom_hash, elements_with_vectors, is_login_page=False, requires_auth=False) -> int` — 같은 state_id 기존 포인트 삭제 후 재적재. payload 에 auth 메타 포함. 반환: 적재 수
 - `search(query_vector: list[float], top_k=5) -> list[dict]` — `{score, state_id, url, xpath, tag, text, ...}` 리스트
 
 ## `graph.py` — Neo4j
 - `ensure_constraints() -> None` — startup. `State.state_id` UNIQUE
 - `close() -> None` — shutdown
 - `state_exists(state_id) -> bool` — State 노드 존재 여부. `/dom/check` 히트 판정용
-- `upsert_state(state_id, url, dom_hash) -> None` — MERGE
+- `upsert_state(state_id, url, dom_hash, is_login_page=False, requires_auth=False) -> None` — MERGE + auth 메타 SET
 - `add_edge(from_state_id, to_state_id, trigger_xpath, trigger_text) -> None` — MERGE 엣지. 같은 (from,to) 면 trigger 갱신
 - `shortest_path(from_state_id, to_state_id) -> list[dict]` — 최대 hop 20. 각 hop = `{trigger_xpath, trigger_text, from_url, to_url}`
 

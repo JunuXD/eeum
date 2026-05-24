@@ -47,7 +47,9 @@ class DomUploadResponse(BaseModel):
 class QueryRequest(BaseModel):
     session_id: str | None = None
     query: str
-    current_state_id: str
+    # restricted 페이지 (chrome://newtab 등) 나 snapshot 미수집 시 빈 값/None 가능.
+    # 그 경우 cold-start 인덱싱과 same-page 우선 로직은 자동 skip.
+    current_state_id: str | None = None
     current_url: str | None = None
     current_dom_hash: str | None = None
     current_elements: list[DomElement] | None = None
@@ -165,7 +167,24 @@ class QueryResponse(BaseModel):
     session_id: str
     expires_at: str
     target_element: TargetElement
+    alternatives: list[TargetElement] = Field(default_factory=list)
     navigation_path: list[NavigationStep] = Field(default_factory=list)
+    reasoning: str = ""
+    # 로그인 필요/로그인 페이지 도착 등 사용자에게 보여줄 시스템 알림. None 이면 미표시.
+    notice: str | None = None
+    # same_page: 현재 페이지 안에서 끝남
+    # graph_path: Neo4j shortestPath 사용
+    # find_link: 현재 페이지 elements 에서 target host 향한 링크 click
+    # direct_navigate: 그래프 비고 link 도 없어서 navigate 폴백
+    # official_lookup: site_rules / Wikidata 로 호스트 찾아 navigate
+    resolution: Literal[
+        "same_page",
+        "graph_path",
+        "find_link",
+        "direct_navigate",
+        "official_lookup",
+        "needs_clarification",
+    ] = "same_page"
     processing_ms: int = 0
     tokens: TokenUsage = Field(default_factory=TokenUsage)
 

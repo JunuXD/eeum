@@ -41,6 +41,8 @@ async def upsert_elements(
     url: str,
     dom_hash: str,
     elements_with_vectors: list[tuple[dict, list[float]]],
+    is_login_page: bool = False,
+    requires_auth: bool = False,
 ) -> int:
     if not elements_with_vectors:
         return 0
@@ -75,6 +77,8 @@ async def upsert_elements(
                     "text": element.get("text", ""),
                     "aria_label": element.get("aria_label"),
                     "role": element.get("role"),
+                    "is_login_page": is_login_page,
+                    "requires_auth": requires_auth,
                 },
             )
         )

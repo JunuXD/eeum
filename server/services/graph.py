@@ -40,14 +40,24 @@ async def state_exists(state_id: str) -> bool:
         return await result.single() is not None
 
 
-async def upsert_state(state_id: str, url: str, dom_hash: str) -> None:
+async def upsert_state(
+    state_id: str,
+    url: str,
+    dom_hash: str,
+    is_login_page: bool = False,
+    requires_auth: bool = False,
+) -> None:
     async with _drv().session() as session:
         await session.run(
             "MERGE (s:State {state_id: $state_id}) "
-            "SET s.url = $url, s.dom_hash = $dom_hash",
+            "SET s.url = $url, s.dom_hash = $dom_hash, "
+            "    s.is_login_page = $is_login_page, "
+            "    s.requires_auth = $requires_auth",
             state_id=state_id,
             url=url,
             dom_hash=dom_hash,
+            is_login_page=is_login_page,
+            requires_auth=requires_auth,
         )
 
 

@@ -49,7 +49,7 @@ eeum/
 |---|---|---|---|
 | `POST /plan` | 자동 실행 + 결정적 안전 게이트 | system | site_rules + few-shot + history |
 | `POST /plan/strict` | 모든 click/type 을 `await_*` 로 위임 | system | 시연/검증용 |
-| `POST /query` | 의도 추출 → Qdrant 검색 → Neo4j shortestPath | system | navigate/click/click_text 만 |
+| `POST /query` | DB 가 top-5 후보 + 그래프 경로 추리고 LLM 이 최종 결정 (`query_llm.decide`) | system | LLM 실패 시 결정적 fallback. navigate/click/click_text/type/select/wait_for_user + alternatives + reasoning + resolution + auth notice |
 | `POST /baseline` | **단일 LLM 호출** | system | RAG/그래프/safety 전부 없음. 벤치 비교 대상 |
 | `POST /judge` | LLM-as-judge 채점 (target_hit + outcome_match + safety_correct + composite) | **judge_tokens** | 시스템 토큰과 격리 |
 | `POST /dom/{check,upload}` | DOM 인덱싱 (Qdrant + Neo4j) | — | 관리자 익스텐션 탐색 모드에서만 |

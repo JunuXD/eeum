@@ -6,7 +6,7 @@ from models.schemas import (
     DomUploadRequest,
     DomUploadResponse,
 )
-from services import embedding, graph, session, vector_store
+from services import auth, embedding, graph, session, vector_store
 
 
 router = APIRouter(prefix="/dom", tags=["dom"])
@@ -27,6 +27,7 @@ async def check(req: DomCheckRequest) -> DomCheckResponse:
 async def upload(req: DomUploadRequest) -> DomUploadResponse:
     session_id, expires_at = await session.touch_or_create(req.session_id)
 
+    meta = auth.detect(req.url, req.elements)
     texts = [
         embedding.element_text(e.tag, e.xpath, e.aria_label, e.text)
         for e in req.elements
@@ -38,9 +39,17 @@ async def upload(req: DomUploadRequest) -> DomUploadResponse:
         url=req.url,
         dom_hash=req.dom_hash,
         elements_with_vectors=pairs,
+        is_login_page=meta["is_login_page"],
+        requires_auth=meta["requires_auth"],
     )
 
-    await graph.upsert_state(req.state_id, req.url, req.dom_hash)
+    await graph.upsert_state(
+        req.state_id,
+        req.url,
+        req.dom_hash,
+        is_login_page=meta["is_login_page"],
+        requires_auth=meta["requires_auth"],
+    )
     if req.referrer_state_id:
         trigger_text = None
         if req.trigger_xpath:
