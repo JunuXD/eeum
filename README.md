@@ -303,8 +303,8 @@ eeum/
 | `EMBEDDING_DIM` | `1536` | Qdrant 컬렉션 차원 |
 | `QDRANT_URL` | `http://qdrant:6333` | |
 | `NEO4J_URI` | `bolt://neo4j:7687` | |
-| `NEO4J_USER` / `NEO4J_PASSWORD` | `neo4j` / `password` | |
-| `POSTGRES_DSN` | `postgresql://eeum:eeum@postgres:5432/eeum` | |
+| `NEO4J_USER` / `NEO4J_PASSWORD` | `neo4j` / required | |
+| `POSTGRES_DSN` | required | |
 
 ## 로컬 개발 (DB 만 Docker, API 는 호스트)
 
@@ -315,10 +315,10 @@ pip install -r requirements.txt
 
 docker compose up -d qdrant neo4j postgres
 
-export OPENAI_API_KEY=sk-...
+export OPENAI_API_KEY=<openai-api-key>
 export QDRANT_URL=http://localhost:6333
 export NEO4J_URI=bolt://localhost:7687
-export POSTGRES_DSN=postgresql://eeum:eeum@localhost:5432/eeum
+export POSTGRES_DSN=<postgres-dsn>
 
 uvicorn main:app --reload --port 8000
 ```
