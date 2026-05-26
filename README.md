@@ -90,6 +90,47 @@ docker compose up --build
 - Qdrant 대시보드: <http://localhost:6333/dashboard>
 - Neo4j 브라우저: <http://localhost:7474>
 
+### 공용 nginx로 배포
+
+상위 `proxy/` 프로젝트의 공용 `proxy-nginx`를 쓰는 구성입니다. 앱은 external Docker network `proxy`에 붙고, nginx가 `eeum-api:8000`으로 프록시합니다.
+
+```bash
+cd /home/lickelon/projects/proxy
+just network
+
+cd /home/lickelon/projects/eeum/server
+cp .env.example .env          # OPENAI_API_KEY와 DB 비밀번호 채우기
+docker compose -f docker-compose.prod.yml --project-name eeum up -d --build
+```
+
+nginx 설정은 `deploy/nginx/`의 예시를 사용합니다. `eeum.elhye.com`을 실제 도메인으로 바꾼 뒤 공용 proxy의 `conf.templates/`에 넣고 아래 순서로 활성화합니다.
+
+```bash
+cd /home/lickelon/projects/proxy
+cp /home/lickelon/projects/eeum/deploy/nginx/eeum.http.conf conf.templates/<domain>.http.conf
+cp /home/lickelon/projects/eeum/deploy/nginx/eeum.https.conf conf.templates/<domain>.https.conf
+just up <domain>
+just cert-init <domain> jindoman0@naver.com
+```
+
+배포 후 익스텐션의 `SERVER_URL`은 `https://<domain>`으로 바꿔서 로드합니다.
+
+루트 `justfile`을 쓰면 백엔드 배포와 익스텐션 zip 생성을 같이 실행할 수 있습니다. `SERVER_URL`은 루트 `.env` 또는 쉘 환경변수로 지정합니다.
+
+```bash
+cd /home/lickelon/projects/eeum
+SERVER_URL=https://eeum.elhye.com just deploy
+```
+
+익스텐션 zip을 GitHub Release에 업로드하려면 아래를 실행합니다. `latest` 릴리즈의 asset은 고정 파일명으로 덮어써지므로 다운로드 URL도 고정됩니다.
+
+```bash
+SERVER_URL=https://eeum.elhye.com just release
+```
+
+- <https://github.com/JunuXD/eeum/releases/latest/download/eeum-extension.zip>
+- <https://github.com/JunuXD/eeum/releases/latest/download/eeum-benchmark-extension.zip>
+
 ### 2) Chrome Extension 로드
 
 `chrome://extensions` → 개발자 모드 ON → **압축해제된 확장 프로그램 로드**:
