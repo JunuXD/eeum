@@ -14,9 +14,9 @@ class Settings(BaseSettings):
 
     neo4j_uri: str = "bolt://neo4j:7687"
     neo4j_user: str = "neo4j"
-    neo4j_password: str
+    neo4j_password: str = "password"
 
-    postgres_dsn: str
+    postgres_dsn: str = "postgresql://eeum:eeum@postgres:5432/eeum"
 
     session_ttl_seconds: int = 60 * 60 * 24 * 7
 
