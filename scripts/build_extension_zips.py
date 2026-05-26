@@ -61,6 +61,7 @@ def build_zip(source: Path, archive_prefix: str, config_object: str, server_url:
     version = manifest_version(source)
     archive = DIST / f"{archive_prefix}-v{version}.zip"
     latest_archive = DIST / f"{archive_prefix}-latest.zip"
+    release_archive = DIST / f"{archive_prefix}.zip"
 
     with tempfile.TemporaryDirectory(prefix=f"{archive_prefix}-") as tmp:
         build_dir = Path(tmp) / source.name
@@ -80,6 +81,7 @@ def build_zip(source: Path, archive_prefix: str, config_object: str, server_url:
         )
 
     shutil.copy2(archive, latest_archive)
+    shutil.copy2(archive, release_archive)
     return archive
 
 

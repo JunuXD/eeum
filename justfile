@@ -22,8 +22,8 @@ release: extension-zips
       --latest; \
   fi
   gh release upload {{RELEASE_TAG}} \
-    dist/eeum-extension-latest.zip#eeum-extension.zip \
-    dist/eeum-benchmark-extension-latest.zip#eeum-benchmark-extension.zip \
+    dist/eeum-extension.zip \
+    dist/eeum-benchmark-extension.zip \
     --clobber
 
 backend:
