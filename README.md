@@ -22,7 +22,7 @@ eeum/
                                                           ┌────────────────────────┐
 사이드패널 입력 ─────────────────────────────────────────▶│ POST /plan             │
                                                           │ POST /plan/strict      │
-                                                          │ POST /query            │
+                                                          │ POST /navigate         │
                                                           ├────────────────────────┤
                               케이스 실행 (eeum 모드) ───▶│ POST /plan             │
                               케이스 실행 (baseline) ────▶│ POST /baseline         │  단일 LLM (벤치 비교)
@@ -49,7 +49,7 @@ eeum/
 |---|---|---|---|
 | `POST /plan` | 자동 실행 + 결정적 안전 게이트 | system | site_rules + few-shot + history |
 | `POST /plan/strict` | 모든 click/type 을 `await_*` 로 위임 | system | 시연/검증용 |
-| `POST /query` | DB 가 top-5 후보 + 그래프 경로 추리고 LLM 이 최종 결정 (`query_llm.decide`) | system | LLM 실패 시 결정적 fallback. navigate/click/click_text/type/select/wait_for_user + alternatives + reasoning + resolution + auth notice |
+| `POST /navigate` | DB 가 top-5 후보 + 그래프 경로 추리고 LLM 이 최종 결정 (`query_llm.decide`) | system | LLM 실패 시 결정적 fallback. navigate/click/click_text/type/select/wait_for_user + alternatives + reasoning + resolution + auth notice |
 | `POST /baseline` | **단일 LLM 호출** | system | RAG/그래프/safety 전부 없음. 벤치 비교 대상 |
 | `POST /judge` | LLM-as-judge 채점 (target_hit + outcome_match + safety_correct + composite) | **judge_tokens** | 시스템 토큰과 격리 |
 | `POST /dom/{check,upload}` | DOM 인덱싱 (Qdrant + Neo4j) | — | 관리자 익스텐션 탐색 모드에서만 |
@@ -147,7 +147,7 @@ SERVER_URL=https://eeum.elhye.com just release
 | 요소 | 동작 |
 |---|---|
 | 🗑 | 세션 초기화 |
-| ⚙ | 설정 — 엔드포인트 드랍다운(`/plan`/`/plan/strict`/`/query`) + DB stats (read-only) |
+| ⚙ | 설정 — 엔드포인트 드랍다운(`/plan`/`/plan/strict`/`/navigate`) + DB stats (read-only) |
 | 📜 | 대화 내역 (Postgres 영속화) |
 | 입력란 | 자연어 요청 → 액션 시퀀스 실행 |
 
@@ -181,8 +181,8 @@ SERVER_URL=https://eeum.elhye.com just release
 
 **③ 탐색 (Explorer)**
 - 토글 ON → 사용자가 사이트를 손으로 돌아다니는 동안 페이지 변화 자동 감지
-- `/dom/check` 후 cache miss 면 `/dom/upload` — Qdrant 임베딩 + Neo4j 그래프 적재
-- 클릭 이벤트는 `trigger_xpath` 로 기록되어 그래프 엣지에 사용
+- `/dom/check` 후 cache miss 면 `/dom/upload` — **페이지를 LLM(SUMMARY_MODEL) 으로 요약 → 그 요약을 임베딩 → Qdrant 에 state 1개당 1 point** + Neo4j 그래프 적재
+- 클릭 이벤트는 `trigger_xpath` 로 기록되어 그래프 엣지에 사용 (element 정보는 그래프 엣지에만)
 
 **④ DB**
 - `/admin/stats` 카운트 표시 (Qdrant points / Neo4j states / edges)
@@ -251,7 +251,7 @@ eeum/
 │   ├── main.py
 │   ├── routers/
 │   │   ├── plan.py             POST /plan, /plan/strict
-│   │   ├── query.py            POST /query  (intent + Qdrant + 그래프)
+│   │   ├── query.py            POST /navigate  (의도 + Qdrant + 그래프 + LLM)
 │   │   ├── baseline.py         POST /baseline  (단일 LLM 호출)
 │   │   ├── judge.py            POST /judge
 │   │   ├── dom.py              POST /dom/check, /dom/upload
@@ -354,8 +354,9 @@ uvicorn main:app --reload --port 8000
 - **state 캐시**: 별도 캐시 없음 — `/dom/check` 는 Neo4j 의 `State` 노드 존재 여부로 응답
 - **Postgres 스키마**: `conversations(session_id, role, content, created_at)` + `session_meta(session_id, last_url, expires_at, updated_at)` — 앱 시작 시 자동 마이그레이션
 - **Neo4j 리셋**: `/admin/reset` 권장. 수동은 `MATCH (n) DETACH DELETE n;`
-- **Qdrant 컬렉션**: 앱 시작 시 자동 생성 (`dom_elements`, COSINE, dim=1536)
+- **Qdrant 컬렉션**: 앱 시작 시 자동 생성 (`dom_elements`, COSINE, dim=1536). **page (state) 단위**: 1 state = 1 point, vector 는 LLM 페이지 요약의 임베딩
 - **OpenAI 호환성 핀**: `requirements.txt` 에 `httpx<0.28` (openai 1.54.0 의 `proxies` 인자 회피)
+- **임베딩 구조 마이그레이션 (element → page)**: 기존 element 단위 데이터가 있으면 schema 호환 X. 한 번 `/admin/reset` (관리자 익스텐션의 "DB" 탭) 후 탐색 모드로 재인덱싱.
 
 ## 트러블슈팅
 

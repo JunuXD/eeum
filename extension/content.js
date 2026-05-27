@@ -117,13 +117,44 @@
     const sig = parts.join("\n");
     const data = new TextEncoder().encode(sig);
     const buf = await crypto.subtle.digest("SHA-256", data);
+    // SHA-256 앞 16 바이트 = 헥스 32자. benchmark-extension/lib/dom_capture.js 와 길이 일치 필수.
     return Array.from(new Uint8Array(buf))
-      .slice(0, 8)
+      .slice(0, 16)
       .map((b) => b.toString(16).padStart(2, "0"))
       .join("");
   }
 
   // ── 4. 상태 식별자 ─────────────────────────────────────────
+  // URL 정규화 — 탐색 모드(관리자 익스텐션) 의 dom_capture.js 와 동일해야
+  // 같은 페이지가 Qdrant 에 1개 state 로 매칭됨.
+  const _TRACKING_PARAM_PREFIXES = ["utm_", "mc_", "ga_"];
+  const _TRACKING_PARAM_NAMES = new Set([
+    "gclid", "fbclid", "ref", "_ga", "_gl", "igshid", "yclid", "msclkid",
+    "dclid", "ttclid", "li_fat_id", "vero_id", "wickedid", "mkt_tok",
+  ]);
+  function normalizeUrl(href) {
+    try {
+      const u = new URL(href, location.href);
+      const toDelete = [];
+      for (const k of u.searchParams.keys()) {
+        const kl = k.toLowerCase();
+        if (_TRACKING_PARAM_NAMES.has(kl)) { toDelete.push(k); continue; }
+        if (_TRACKING_PARAM_PREFIXES.some((p) => kl.startsWith(p))) toDelete.push(k);
+      }
+      for (const k of toDelete) u.searchParams.delete(k);
+      const sorted = [...u.searchParams.entries()].sort(([a], [b]) => a.localeCompare(b));
+      u.search = "";
+      for (const [k, v] of sorted) u.searchParams.append(k, v);
+      if (u.pathname.length > 1 && u.pathname.endsWith("/")) {
+        u.pathname = u.pathname.replace(/\/+$/, "");
+      }
+      if (u.hash === "#") u.hash = "";
+      return u.toString();
+    } catch (_) {
+      return href;
+    }
+  }
+
   function makeStateId(url, hash) {
     return `${url}|${hash}`;
   }
@@ -140,6 +171,60 @@
     let idx = elements.findIndex((e) => e.text === t);
     if (idx >= 0) return idx;
     return elements.findIndex((e) => e.text && e.text.includes(t));
+  }
+
+  // hover-driven 메뉴 대응 — visible 필터 무시하고 DOM 트리에서 target 찾기.
+  // click 직전 hidden target 의 visible 조상에 hover event dispatch → JS 메뉴
+  // 핸들러 (mouseenter/mouseover/pointerenter) 가 메뉴를 펼치게 유도.
+  function findHiddenTargetByXpath(xpath) {
+    try {
+      const r = document.evaluate(
+        xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null
+      );
+      return r.singleNodeValue || null;
+    } catch (_) {
+      return null;
+    }
+  }
+  function findHiddenTargetByText(text) {
+    const t = (text || "").trim();
+    if (!t) return null;
+    const all = Array.from(document.querySelectorAll(SELECTOR));
+    let exact = null;
+    let partial = null;
+    let partialLen = Infinity;
+    for (const el of all) {
+      const elText = (el.innerText || el.value || "").trim();
+      if (!elText) continue;
+      if (elText === t) { exact = el; break; }
+      if (elText.includes(t) && elText.length < partialLen) {
+        partial = el;
+        partialLen = elText.length;
+      }
+    }
+    return exact || partial;
+  }
+  function dispatchHover(el) {
+    const opts = { bubbles: true, cancelable: true, view: window };
+    for (const type of ["pointerover", "pointerenter", "mouseover", "mouseenter"]) {
+      try { el.dispatchEvent(new MouseEvent(type, opts)); } catch (_) {}
+    }
+  }
+  async function tryAncestorHover(el) {
+    // el 이 invisible 일 때 visible 한 조상 element 찾아서 hover dispatch.
+    // 너무 위 (body/html) 까지 가지 않도록 5단계만 위로 탐색.
+    let node = el.parentElement;
+    let hops = 0;
+    while (node && hops < 5 && node !== document.body) {
+      if (isVisible(node)) {
+        dispatchHover(node);
+        await sleep(180);
+        return true;
+      }
+      node = node.parentElement;
+      hops += 1;
+    }
+    return false;
   }
 
   // ── 9. 액션 실행 ────────────────────────────────────────────
@@ -401,7 +486,7 @@
     }
 
     // 요소 기반 액션 - 현재 DOM 에서 재추출 후 xpath → index 변환
-    const elements = extractElements();
+    let elements = extractElements();
 
     let index = -1;
     if (action.type === "click_text" || action.type === "await_click_text") {
@@ -410,14 +495,38 @@
       index = findIndexByXpath(action.xpath, elements);
     }
 
+    // 1차 매칭 실패 — hover 메뉴 안 hidden element 가능성. 조상에 hover dispatch 후 재시도
+    let el = null;
     if (index < 0) {
+      const hidden =
+        action.type === "click_text" || action.type === "await_click_text"
+          ? findHiddenTargetByText(action.text)
+          : (action.xpath ? findHiddenTargetByXpath(action.xpath) : null);
+      if (hidden) {
+        await tryAncestorHover(hidden);
+        elements = extractElements();
+        index =
+          action.type === "click_text" || action.type === "await_click_text"
+            ? findByText(action.text, elements)
+            : findIndexByXpath(action.xpath, elements);
+        if (index >= 0) {
+          el = elements[index]._el;
+        } else {
+          // hover 후에도 visible 안 됨 — hidden element 자체로 강제 시도
+          el = hidden;
+        }
+      }
+    } else {
+      el = elements[index]._el;
+    }
+
+    if (!el) {
       return {
         ok: false,
         error: `요소를 찾을 수 없음 (${action.type}: ${action.xpath || action.text})`,
       };
     }
 
-    const el = elements[index]._el;
     el.scrollIntoView({ block: "center", behavior: "smooth" });
     await sleep(250);
 
@@ -500,9 +609,10 @@
       if (msg.type === "REQUEST_DOM_SNAPSHOT") {
         const elements = extractElements();
         const hash = await computeDomHash(elements);
+        const url = normalizeUrl(location.href);
         sendResponse({
-          state_id: makeStateId(location.href, hash),
-          url: location.href,
+          state_id: makeStateId(url, hash),
+          url,
           dom_hash: hash,
           referrer_state_id: null,
           trigger_xpath: null,

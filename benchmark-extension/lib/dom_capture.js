@@ -14,6 +14,40 @@
   const REAL_CONTROL_SELECTOR = "button, input, select, textarea, a";
   const REAL_CONTROL_TAGS = new Set(["BUTTON", "INPUT", "SELECT", "TEXTAREA", "A"]);
 
+  // URL 정규화 — 같은 페이지가 utm_*, fragment, trailing-slash 차이로 별개 state 가
+  // 되는 문제 방지. state_id 와 payload url 양쪽에서 같은 정규화된 값을 사용.
+  const _TRACKING_PARAM_PREFIXES = ["utm_", "mc_", "ga_"];
+  const _TRACKING_PARAM_NAMES = new Set([
+    "gclid", "fbclid", "ref", "_ga", "_gl", "igshid", "yclid", "msclkid",
+    "dclid", "ttclid", "li_fat_id", "vero_id", "wickedid", "mkt_tok",
+  ]);
+  function normalizeUrl(href) {
+    try {
+      const u = new URL(href, location.href);
+      // tracking params 제거
+      const toDelete = [];
+      for (const k of u.searchParams.keys()) {
+        const kl = k.toLowerCase();
+        if (_TRACKING_PARAM_NAMES.has(kl)) { toDelete.push(k); continue; }
+        if (_TRACKING_PARAM_PREFIXES.some((p) => kl.startsWith(p))) toDelete.push(k);
+      }
+      for (const k of toDelete) u.searchParams.delete(k);
+      // search 키 정렬 (순서만 다르면 같은 페이지로 처리)
+      const sorted = [...u.searchParams.entries()].sort(([a], [b]) => a.localeCompare(b));
+      u.search = "";
+      for (const [k, v] of sorted) u.searchParams.append(k, v);
+      // trailing slash 정리 — path 가 "/" 만 있으면 유지, 그 외는 끝 "/" 제거
+      if (u.pathname.length > 1 && u.pathname.endsWith("/")) {
+        u.pathname = u.pathname.replace(/\/+$/, "");
+      }
+      // hash 는 그대로 (SPA 라우팅 가능성 — 단 빈 "#" 는 제거)
+      if (u.hash === "#") u.hash = "";
+      return u.toString();
+    } catch (_) {
+      return href;
+    }
+  }
+
   function getXPath(el) {
     if (!el || el.nodeType !== 1) return "";
     if (el === document.body) return "/html/body";
@@ -103,8 +137,10 @@
     const sig = parts.join("\n");
     const data = new TextEncoder().encode(sig);
     const buf = await crypto.subtle.digest("SHA-256", data);
+    // SHA-256 앞 16 바이트 = 헥스 32자. collision 확률을 더 낮추기 위해 8→16 (I).
+    // extension/content.js 의 computeDomHash 와 동일 길이 유지 필수 (state_id 일관성).
     return Array.from(new Uint8Array(buf))
-      .slice(0, 8)
+      .slice(0, 16)
       .map((b) => b.toString(16).padStart(2, "0"))
       .join("");
   }
@@ -116,11 +152,12 @@
   async function snapshot() {
     const elements = extractElements();
     const hash = await computeDomHash(elements);
+    const url = normalizeUrl(location.href);
     return {
-      url: location.href,
+      url,
       title: document.title,
       dom_hash: hash,
-      state_id: makeStateId(location.href, hash),
+      state_id: makeStateId(url, hash),
       elements: stripInternal(elements),
     };
   }
@@ -142,8 +179,10 @@
     stripInternal,
     computeDomHash,
     makeStateId,
+    normalizeUrl,
     snapshot,
     findElementByXPath,
+    isVisible,
     SELECTOR,
   };
 })();

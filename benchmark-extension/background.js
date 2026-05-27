@@ -61,6 +61,73 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     sendResponse({ ok: true });
     return true;
   }
+  // M2 — 새 탭 transition 보존. recordTrigger 시점에 source tab id 키로 저장.
+  if (msg?.type === "BENCH_TRIGGER_RECORDED") {
+    const tabId = sender?.tab?.id;
+    if (typeof tabId === "number") {
+      chrome.storage.local
+        .set({
+          [`${TRIGGER_KEY_PREFIX}${tabId}`]: {
+            xpath: msg.payload?.xpath || null,
+            from_state_id: msg.payload?.from_state_id || null,
+            ts: Date.now(),
+          },
+        })
+        .catch(() => {});
+    }
+    sendResponse({ ok: true });
+    return;
+  }
+  // M2 — 새 탭의 첫 snapshot 시 호출. 자신의 tab.openerTabId 의 trigger 를 찾아 반환.
+  // sessionStorage 가 옮겨가지 않는 target=_blank / ctrl+click / window.open 케이스 복구.
+  if (msg?.type === "BENCH_CONSUME_TRIGGER") {
+    consumeTriggerForTab(sender?.tab?.id).then(sendResponse);
+    return true;
+  }
+});
+
+// M2 — 새 탭 transition 저장/소비 헬퍼.
+// 저장: BENCH_TRIGGER_RECORDED 가 sender tab.id 키로 chrome.storage.local 에 넣음.
+// 소비: 새 탭의 content script 가 BENCH_CONSUME_TRIGGER 를 보내면 그 tab.openerTabId
+// 의 trigger 와 자신의 trigger 중 더 새로운 것 반환 + 삭제 (one-shot, TTL 5초).
+const TRIGGER_KEY_PREFIX = "__eeum_trigger_";
+const TRIGGER_TTL_MS = 5000;
+
+async function consumeTriggerForTab(tabId) {
+  if (typeof tabId !== "number") return null;
+  let tab = null;
+  try {
+    tab = await chrome.tabs.get(tabId);
+  } catch (_) {}
+  const candidateKeys = [`${TRIGGER_KEY_PREFIX}${tabId}`];
+  if (tab && typeof tab.openerTabId === "number") {
+    candidateKeys.push(`${TRIGGER_KEY_PREFIX}${tab.openerTabId}`);
+  }
+  let store;
+  try {
+    store = await chrome.storage.local.get(candidateKeys);
+  } catch (_) {
+    return null;
+  }
+  let chosen = null;
+  let chosenKey = null;
+  for (const k of candidateKeys) {
+    const v = store[k];
+    if (!v) continue;
+    if (Date.now() - (v.ts || 0) > TRIGGER_TTL_MS) continue;
+    if (!chosen || (v.ts || 0) > (chosen.ts || 0)) {
+      chosen = v;
+      chosenKey = k;
+    }
+  }
+  if (chosenKey) chrome.storage.local.remove(chosenKey).catch(() => {});
+  if (!chosen) return null;
+  return { xpath: chosen.xpath || null, from_state_id: chosen.from_state_id || null };
+}
+
+// 탭 닫힐 때 잔여 trigger 정리 (TTL 로도 자연 만료되지만 즉시 청소).
+chrome.tabs.onRemoved.addListener((tabId) => {
+  chrome.storage.local.remove(`${TRIGGER_KEY_PREFIX}${tabId}`).catch(() => {});
 });
 
 async function handleStateChanged(payload) {
@@ -74,11 +141,18 @@ async function handleStateChanged(payload) {
     });
     if (check.cache_miss) {
       const uploaded = await callDomUpload(payload);
+      // edge 는 referrer_state_id 가 있을 때만 서버가 add_edge 호출 — 동일 조건으로 카운트.
+      // graph.add_edge 는 MERGE 라 동일 from→to 는 새로 만드는 게 아니라 trigger 만 갱신.
+      // 정확한 unique 새 edge 수는 /admin/stats 의 neo4j_edges 로 확인.
+      const edgeAdded = !!payload.referrer_state_id;
       sendToPanel({
         type: "EXPLORE_CAPTURED",
         payload: {
           url: payload.url,
           stored: uploaded.stored,
+          edge_added: edgeAdded,
+          referrer_state_id: payload.referrer_state_id || null,
+          trigger_xpath: payload.trigger_xpath || null,
         },
       });
     }
@@ -179,8 +253,20 @@ async function handlePanelMessage(port, msg) {
         break;
       }
       case "BENCH_EXPLORE_TOGGLE": {
-        await chrome.storage.local.set({ bench_explore: !!msg.payload.on });
-        port.postMessage({ type: "EXPLORE_STATE", payload: { on: !!msg.payload.on } });
+        const next = !!msg.payload.on;
+        const { bench_explore: prev } = await chrome.storage.local.get(
+          "bench_explore"
+        );
+        await chrome.storage.local.set({ bench_explore: next });
+        port.postMessage({ type: "EXPLORE_STATE", payload: { on: next } });
+        // OFF → ON 전환 시 활성 탭 새로고침. 새로 주입된 content.js 의 initial 캡처
+        // 경로로 깨끗이 잡히도록. 기존 M3 의 in-place "explore-on" 캡처를 대체.
+        if (next && !prev) {
+          const tab = await activeTab();
+          if (tab?.id != null) {
+            chrome.tabs.reload(tab.id).catch(() => {});
+          }
+        }
         break;
       }
       case "BENCH_EXPLORE_STATE": {

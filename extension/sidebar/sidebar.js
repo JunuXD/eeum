@@ -393,7 +393,7 @@
   const endpointStatus = document.getElementById("endpoint-status");
 
   const DEFAULT_ENDPOINT = "/plan";
-  const VALID_ENDPOINTS = new Set(["/plan", "/plan/strict", "/query"]);
+  const VALID_ENDPOINTS = new Set(["/plan", "/plan/strict", "/navigate"]);
 
   chrome.storage.local.get("planning_endpoint", ({ planning_endpoint }) => {
     const value =

@@ -203,7 +203,7 @@ server/
 ├── main.py                  # FastAPI 앱 엔트리포인트
 ├── routers/
 │   ├── dom.py               # POST /dom/check, POST /dom/upload
-│   └── query.py             # POST /query
+│   └── query.py             # POST /navigate
 ├── services/
 │   ├── session.py           # 세션 발급 및 컨텍스트 관리
 │   ├── embedding.py         # OpenAI 임베딩 호출
@@ -249,35 +249,37 @@ POST /dom/check (state_id 캐시 확인)
 POST /dom/upload (캐시 미스 시 요소 목록 수신)
     │
     ▼
-각 요소의 (tag + xpath + aria-label + text) 조합 → 임베딩 생성 (OpenAI API)
+auth.detect(url, elements) → {is_login_page, requires_auth}
     │
     ▼
-Qdrant에 저장 (payload에 state_id, url, xpath 등 포함)
+page_summary.summarize(url, elements) → LLM 으로 페이지 요약 한 덩어리 생성
     │
     ▼
-referrer_state_id 있으면 Neo4j에 엣지 추가
-(referrer_state_id → state_id, trigger_xpath/trigger_text 속성 포함)
+embedding.embed_one(summary) → 페이지 벡터 1개
     │
     ▼
-(Neo4j 의 State 노드 존재 자체가 향후 /dom/check 의 cache 히트 신호)
+Qdrant에 1 point 저장 (state 단위)
+    │
+    ▼
+Neo4j upsert_state + referrer_state_id 있으면 add_edge
+(엣지에 trigger_xpath / trigger_text 저장 — element 단위 정보의 유일한 저장처)
 ```
 
-### Qdrant 저장 구조
+### Qdrant 저장 구조 (page 단위)
 
 ```
 collection: "dom_elements"
 
-point:
-  vector: float[]
+point (1 state = 1 point):
+  id: UUIDv5(state_id)              // 자동 overwrite
+  vector: float[]                   // page_summary 의 임베딩
   payload:
-    state_id: string        // "https://example.com/settings|a1b2c3"
+    state_id: string                // "https://example.com/settings|a1b2c3"
     url: string
     dom_hash: string
-    xpath: string
-    tag: string
-    text: string
-    aria_label: string
-    role: string
+    summary: string                 // LLM 페이지 요약
+    is_login_page: bool
+    requires_auth: bool
 ```
 
 ### Navigation Graph 구조 (Neo4j)
@@ -301,31 +303,38 @@ Neo4j 특이사항:
 ### 쿼리 처리 플로우
 
 ```
-POST /query (session_id, query, current_state_id 수신)
+POST /navigate (session_id, query, current_state_id 수신)
     │
     ▼
-세션 컨텍스트 조회 (최근 10턴)
+세션 슬라이딩 + (cold-start: 현재 페이지 미인덱스 시 page_summary → 1 vector → upsert_state)
     │
     ▼
-query 임베딩 생성 (OpenAI API)
+intent.extract → {keyword, site_hint, value, ambiguous, clarifying_question}
+    │ (ambiguous=true 면 needs_clarification 응답 즉시 반환)
+    ▼
+keyword 임베딩 → Qdrant 검색 (page 단위 top-30)
     │
     ▼
-Qdrant 유사도 검색 (상위 5개)
+boost re-rank (same_state +0.10, same_domain +0.15, path_keyword +0.05) → top-5 후보
     │
     ▼
-각 결과의 state_id 추출
-    │
-    ├─ current_state_id와 동일 → 바로 xpath 반환
-    │
-    └─ 다른 state_id → Neo4j shortestPath로 경로 탐색
-                        엣지의 trigger_xpath 순서대로 조합
-                              │
-                              ▼
-                        경로 + target xpath 반환
+top 1~2 후보에 대해 graph.shortest_path 미리 조회
     │
     ▼
-세션 컨텍스트에 이번 턴 추가 (sliding window, 최대 10턴)
-session_meta.expires_at 을 +7일로 슬라이딩
+query_llm.decide(page 후보 + graph_hops + current_elements + fallback_url)
+    │ (실패 시 _build_deterministic 폴백)
+    ▼
+target state 의 처리:
+    ├─ same_page (target.state_id == current) → nav_path=[] (클라이언트가 current_elements 에서 매칭)
+    ├─ graph_path: graph_hops 의 trigger_text/xpath 따라 click 시퀀스
+    ├─ find_link: current_elements 의 a[href] 중 target host 향한 것 click
+    ├─ direct_navigate / official_lookup: navigate(target_url) 한 번
+    │
+    ▼
+auth_meta 가 requires_auth 면 notice + wait_for_user, is_login_page 면 notice 만
+    │
+    ▼
+QueryResponse (target_element + alternatives + navigation_path + reasoning + resolution + notice)
 ```
 
 ### 응답 구조

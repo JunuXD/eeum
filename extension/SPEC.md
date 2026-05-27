@@ -15,12 +15,12 @@ MV3 sidePanel. 일상 사용자가 자연어 요청을 입력하면 액션 실�
 - `getKnownSessions()` / `registerKnownSession(id)` / `unregisterKnownSession(id)` — 다중 세션 목록 관리
 
 ### 설정
-- `getPlanningEndpoint()` — `/plan` / `/plan/strict` / `/query` 중 사이드패널 설정값
+- `getPlanningEndpoint()` — `/plan` / `/plan/strict` / `/navigate` 중 사이드패널 설정값
 - `getServerUrl()` — `CFG.SERVER_URL` 그대로 반환 (trailing slash 제거)
 
 ### 서버 호출
 - `postJSON(path, body)` / `getJSON(path)` / `deleteJSON(path)` — fetch wrapper. 401/429 처리
-- `callPlan(query, snapshot)` — endpoint 선택 + cross-site 의도 시 elements 비우기 + 헤더에 last_url
+- `callPlan(query, snapshot)` — endpoint 선택 + cross-site 의도 시 elements 비우기 + 헤더에 last_url. `/navigate` 응답의 `resolution`: `needs_clarification`/`page_explain` 면 actions=[] + notice 를 explanation 으로 표시 (액션 실행 안 함)
 
 ### 활성 탭 / content script
 - `getActiveTabId()`, `sendToTab(tabId, msg)`, `ensureContentScript(tabId)`, `fetchCurrentSnapshot(tabId)` — content script 미주입 시 자동 inject + REQUEST_DOM_SNAPSHOT
@@ -59,10 +59,13 @@ IIFE, exports 없음. background 가 보내는 단발성 메시지만 처리.
 ### DOM 추출
 - `getXPath(el)` — `/html/body/.../tag[idx]` 형식
 - `extractElements()` — `button, input, select, textarea, a, [role], [aria-label]` 중 visible + meaningful (wrapper 의 leaf 우선)
-- `computeDomHash(elements)` — stableSignature 정렬 후 SHA-256 앞 16자. id/aria-label/name/짧고 숫자 없는 텍스트만 시그너처에 포함
+- `computeDomHash(elements)` — stableSignature 정렬 후 SHA-256 앞 16 바이트 (헥스 32자). id/aria-label/name/짧고 숫자 없는 텍스트만 시그너처에 포함. 관리자 익스텐션 `lib/dom_capture.js` 와 길이 동일 (state_id 일관성)
+- `normalizeUrl(href)` — tracking params 제거 + trailing `/` 정리 + search 키 정렬. 관리자 익스텐션 `dom_capture.js` 의 동명 함수와 동일 로직 (state_id 매칭 일관성)
+- `REQUEST_DOM_SNAPSHOT` 응답의 `url` / `state_id` 는 정규화된 값
 
 ### 액션 실행
 - `executeOne(action)` — navigate/click/click_text/type/select/scroll/highlight/wait/wait_for_user/site_search/await_*
+- **hover 메뉴 대응**: click(_text) / await_click(_text) 실행 시 1차 visible elements 에서 매칭 실패하면 `findHiddenTargetByXpath` / `findHiddenTargetByText` 로 hidden 까지 탐색 → `tryAncestorHover(el)` 로 조상 (≤5 hops, visible 이고 body 아님) 에 pointerover/pointerenter/mouseover/mouseenter dispatch + 180ms 대기 → 재추출 + 재매칭. JS 핸들러 기반 메뉴는 펼쳐짐 (`:hover` CSS-only 메뉴는 못 풀음)
 - `highlightElement(el, holdMs)` — 600ms 펄스 오버레이
 - `persistentHighlight(el)` — rAF 추적, await_* 용 영구 펄스. cleanup 함수 반환
 - `waitForUserClick(targetEl, timeoutMs)` — `{userClicked, timedOut}`
@@ -83,6 +86,6 @@ DOM ready 후 module 패턴.
 ### chrome.storage.local 키
 - `session_id`, `session_expires_at`
 - `known_sessions: string[]`
-- `planning_endpoint: "/plan" | "/plan/strict" | "/query"` (기본 `/plan`)
+- `planning_endpoint: "/plan" | "/plan/strict" | "/navigate"` (기본 `/plan`)
 - (`server_url_override` 는 제거됨)
 - (`exploration_mode` 는 제거됨)

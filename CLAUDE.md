@@ -44,13 +44,14 @@ private (`_` prefix) 함수와 한 모듈 내부에서만 쓰는 helper 는 SPEC
 핵심 엔드포인트:
 - `/plan`, `/plan/strict` — LLM 풀 파이프라인 (site_rules + few-shot + safety)
 - `/baseline` — 단일 LLM 호출 (벤치 비교 대상)
-- `/query` — Qdrant + Neo4j shortestPath (사이트 간 경로 검색)
+- `/navigate` — Qdrant + Neo4j shortestPath + LLM 결정자 (사이트 간 경로 탐색)
 - `/judge` — LLM-as-judge 채점 (judge_tokens 별도)
 - `/dom/check`, `/dom/upload` — DB 채우기
 - 응답 공통: `processing_ms` (서버 처리 시간) + `tokens: {prompt, completion, embedding, total}`
 
 DB 사용 현황:
-- **Qdrant + Neo4j 는 `/query` 전용**. `/plan` 계열은 stateless
+- **Qdrant + Neo4j 는 `/navigate` 전용**. `/plan` 계열은 stateless
+- **Qdrant 는 page (state) 단위**. 1 state = 1 point (vector = `page_summary` 의 임베딩). DOM element 단위 인덱싱 X — element 정보는 Neo4j edge 의 `trigger_xpath/text` 와 클라이언트가 매번 보내주는 `current_elements` 로만 사용
 - **탐색 모드 (관리자 익스텐션)** 에서만 DB 채워짐
 - 자세한 건 README "엔드포인트 요약" 표 + spec.md
 
@@ -60,7 +61,7 @@ DB 사용 현황:
 - 라우트 진입점마다 `metrics.start()` 한 번 부르고 응답에 `metrics.snapshot()` 으로 마무리
 - 메인 익스텐션에는 **explore 토글·서버 URL override·DB reset 이 없다** (모두 관리자 익스텐션으로 이동). DB stats 표시는 메인에도 남아 있음
 - 결과 시각화는 익스텐션 안이 아니라 `bench-viewer/index.html` (정적 페이지) 에서 함
-- `state_id = "{url}|{dom_hash[:8]}"` — `dom_hash` 는 안정 시그너처 (id/aria_label/name/짧고 숫자 없는 텍스트만)
+- `state_id = "{url}|{dom_hash}"` — `dom_hash` 는 SHA-256 앞 16바이트 (헥스 32자), 안정 시그너처 (id/aria_label/name/짧고 숫자 없는 텍스트만) 기반
 - 벤치 익스텐션은 ESM service worker (`"type": "module"`) — content script 는 classic
 - chrome.downloads + data URL 로 저장 (chrome.downloads 권한 + `~/Downloads/eeum-bench/`)
 - MV3 service worker 는 idle 로 죽음 — panel.js 의 `getPort()` lazy reconnect 패턴 유지

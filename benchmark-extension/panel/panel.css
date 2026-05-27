@@ -180,6 +180,34 @@ button.danger { background: var(--danger); color: white; border-color: var(--dan
 .status-line.error { color: var(--danger); }
 .status-line.warn { color: var(--warn); }
 
+.capture-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  max-height: 320px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-elev);
+}
+.capture-list:empty { display: none; }
+.capture-item {
+  display: grid;
+  grid-template-columns: 56px 16px 1fr;
+  gap: 6px;
+  align-items: center;
+  padding: 5px 8px;
+  font-size: 11.5px;
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  border-bottom: 1px solid var(--border);
+  word-break: break-all;
+}
+.capture-item:last-child { border-bottom: none; }
+.capture-item .ts { color: var(--fg-dim); }
+.capture-item .mark { text-align: center; }
+.capture-item .mark.edge { color: var(--success); }
+.capture-item .url { color: var(--fg); }
+
 .progress-bar {
   height: 4px;
   background: var(--bg-elev);
