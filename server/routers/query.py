@@ -42,6 +42,7 @@ from models.schemas import (
 )
 from services import (
     auth,
+    conversations,
     embedding,
     graph,
     intent,
@@ -53,6 +54,14 @@ from services import (
     site_rules,
     vector_store,
 )
+
+
+# intent.extract 에 동봉할 직전 대화 턴 수 (user+assistant pair 2개 = 4 메시지).
+# 너무 많이 넣으면 토큰 비용 + 모호한 흐름이 멀리 떨어진 맥락에 끌려갈 수 있어 2턴만.
+# 클라이언트가 plan 호출 직전에 user 메시지를 conversations 에 log 하므로 현재 query 와
+# 같은 마지막 user 메시지가 history 에 이미 들어있을 가능성이 큼 — +1 더 받아서 trim.
+_INTENT_HISTORY_TURNS = 2
+_INTENT_HISTORY_LIMIT = _INTENT_HISTORY_TURNS * 2 + 1
 
 
 _log = logging.getLogger("eeum.query")
@@ -277,7 +286,32 @@ async def navigate(req: QueryRequest) -> QueryResponse:
         )
 
     # ── 2) 의도 ───────────────────────────────────────────
-    parsed = await intent.extract(req.query)
+    # 직전 2턴(user+assistant 4 메시지)을 같이 넣어 맥락 해석.
+    # 시나리오: 직전 봇이 clarifying_question 을 던졌고 (예: "어느 쇼핑몰?"),
+    # 현재 사용자가 그 답("쿠팡")을 보낸 경우 — intent.extract 가 직전 user 요청
+    # ("주문 내역") 과 현재 답을 합쳐 keyword="주문 내역" + site_hint="coupang.com" 으로
+    # 명확화. 직전 사용자 요청이 그대로 history 마지막 user 로 들어가지만 현재 query
+    # 와 동일하면 중복 제거.
+    history_raw = await conversations.get_recent_messages(
+        session_id, _INTENT_HISTORY_LIMIT
+    )
+    intent_history = [
+        m for m in history_raw if m.get("role") in ("user", "assistant")
+    ]
+    # 마지막 user 메시지가 현재 query 와 동일하면 (재요청) drop — LLM 이 stutter 안 하도록
+    if (
+        intent_history
+        and intent_history[-1].get("role") == "user"
+        and (intent_history[-1].get("content") or "").strip() == req.query.strip()
+    ):
+        intent_history = intent_history[:-1]
+    # 2턴(4 메시지)으로 캡 — 그 이상은 의도 해석 노이즈
+    if len(intent_history) > _INTENT_HISTORY_TURNS * 2:
+        intent_history = intent_history[-_INTENT_HISTORY_TURNS * 2 :]
+    # current_url 도 같이 — 사용자가 사이트 명시 안 해도 현재 페이지 도메인으로 site_hint 추론
+    parsed = await intent.extract(
+        req.query, history=intent_history, current_url=req.current_url
+    )
     keyword: str = parsed["keyword"]
     site_hint: str | None = parsed.get("site_hint")
     value: str | None = parsed.get("value")

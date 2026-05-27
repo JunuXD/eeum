@@ -17,9 +17,11 @@
 - `describe(url: str, elements) -> str` — **사용자 노출용 (page-explain 응답)**. 평서체 2~4문장. 검색용 동의어 나열·"~하고 싶어"류 사용자 의도 모방 표현 금지. summarize 와 동일 모델 호출. 동어반복 없는 자연스러운 페이지 설명. `/navigate` 의 `resolution=page_explain` 분기에서 사용. 실패 시 fallback (URL + 요소 텍스트 일부)
 
 ## `intent.py` — `/navigate` 키워드 추출 + 모호도 판정
-- `extract(query: str) -> dict` — `{keyword, site_hint, value, ambiguous, clarifying_question}`. 짧은 chat 호출(temp=0).
+- `extract(query: str, history: list[dict] | None = None, current_url: str | None = None) -> dict` — `{keyword, site_hint, value, ambiguous, clarifying_question}`. 짧은 chat 호출(temp=0).
   - `value`: 검색/입력 의도 시 사용자가 입력하려는 값 (form-input)
   - `ambiguous=true` + `clarifying_question`: 지시 대명사뿐 / 단어 하나로 의도 광범위 / 사이트 후보 다수 / 동작 미정 등일 때. `/navigate` 가 이 경우 검색 건너뛰고 재질문 응답 (resolution=needs_clarification)
+  - `history`: 이전 1~2턴 (user/assistant) 을 LLM 메시지로 동봉. 직전 봇이 clarifying_question 을 던졌고 현재 사용자가 그 답이면 직전 user 요청 + 현재 답을 합쳐 의도 결정 (예: 직전 "주문 내역" + 봇 "어느 쇼핑몰?" + 현재 "쿠팡" → keyword="주문 내역", site_hint="coupang.com", ambiguous=false). 시간순 list, role 은 user/assistant 만 채택
+  - `current_url`: 사용자 메시지 앞에 `현재 페이지: <url>` 한 줄 prepend. 사이트 명시 안 해도 현재 도메인으로 site_hint 추론 (예: coupang.com 에서 "주문 내역" → site_hint="coupang.com"). 일반 검색엔진 도메인 (google/naver 검색결과 등) 은 채택 안 함
   - JSON 실패 시 query 그대로 반환 (ambiguous=False)
 
 ## `query_llm.py` — `/navigate` 최종 결정자 (LLM 1회)

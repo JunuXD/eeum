@@ -21,6 +21,8 @@
   - `resolution`: `same_page` (nav_path=[]) / `graph_path` / `find_link` / `direct_navigate` / `official_lookup` / `needs_clarification` / `page_explain`
   - same_page 일 때 nav_path 는 빈 배열 → 클라이언트가 current_elements 에서 매칭
   - **intent 가 ambiguous=true 면** 검색·LLM 결정자 건너뛰고 `needs_clarification` 응답 즉시 반환 (notice = 사용자에게 다시 물을 한 줄)
+  - **intent.extract 에 직전 2턴 대화 동봉**: `conversations.get_recent_messages(session_id, 5)` → user/assistant 만 필터 + 현재 query 와 동일한 trailing user 제거 → 최대 4 메시지 (2턴). 직전 봇 clarifying_question 에 대한 사용자 답이면 합쳐서 의도 명확화 (예: 직전 "주문 내역" + 봇 "어느 쇼핑몰?" + 현재 "쿠팡" → 검색 거치지 않고 ambiguous=false 로 흐름 진행). 합쳐도 모호하면 다시 needs_clarification
+  - **intent.extract 에 현재 페이지 URL 도 같이 전달**: 사용자가 사이트를 명시 안 해도 현재 도메인으로 site_hint 추론 가능 (예: coupang.com 에 있을 때 "주문 내역" → site_hint="coupang.com" 자동 채움). 검색엔진 결과 페이지는 채택 안 함
   - **query 가 page-explain 패턴 (`_is_page_explain`)** 이면 intent.extract / 검색 / LLM 결정자 전부 건너뛰고 `page_summary.describe(current_url, current_elements)` 1회 호출 → `resolution="page_explain"`, `navigation_path=[]`, `notice=설명` 으로 즉시 반환. 지시 대명사 ("이 페이지/현재 페이지/이게/이거/여기" 등) + 동사 ("설명/뭐야/어떤 곳/요약" 등) 둘 다 매칭해야 발동. `describe` 는 임베딩 매칭용 `summarize` 와 분리된 사용자 노출 프롬프트 — "~하고 싶어"류 동어반복 방지. /plan 의 R0 룰과 의도 동일
 - 핵심 함수:
   - `_build_from_llm(decision, candidates, ...)` — LLM JSON → QueryResponse. target_index 검증, 액션 Pydantic 파싱
