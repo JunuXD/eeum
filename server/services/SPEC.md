@@ -17,9 +17,10 @@
 - `extract(query: str) -> dict` — `{keyword: str, site_hint: str|None}`. 짧은 chat 호출(temp=0). JSON 실패 시 query 그대로 반환
 
 ## `llm.py` — `/plan` 계열 메인 LLM 호출
-- `plan_actions(query, url, elements, max_elements=50, history=None) -> dict` — 풀 파이프라인: element_ranker → few-shot → site_rules → official_hint → chat. 결과에 `elements_used` 같이 반환
-- `plan_actions_strict(query, url, elements, max_elements=50, history=None) -> dict` — STRICT_SYSTEM_PROMPT 만. site_rules / few-shot 미사용
-- `BASE_SYSTEM_PROMPT` / `STRICT_SYSTEM_PROMPT` — 상수. S1~S4 + R1~R9
+- `plan_actions(query, url, elements, max_elements=50, history=None, history_summary=None) -> dict` — 풀 파이프라인: element_ranker → few-shot → site_rules → official_hint → chat. 결과에 `elements_used` 같이 반환. `history_summary` 는 오래된 대화의 LLM 요약본 — 있으면 system prompt 의 "이전 요약" 섹션으로 끼움
+- `plan_actions_strict(query, url, elements, max_elements=50, history=None, history_summary=None) -> dict` — STRICT_SYSTEM_PROMPT 만. site_rules / few-shot 미사용
+- `summarize_history(prior_summary: str | None, messages: list[dict]) -> str` — 오래된 대화 메시지를 한국어 600자 이내로 압축. prior_summary 있으면 incremental. metrics.add_chat 으로 토큰 자동 누적
+- `BASE_SYSTEM_PROMPT` / `STRICT_SYSTEM_PROMPT` / `SUMMARIZER_SYSTEM_PROMPT` — 상수. S1~S4 + R1~R9 + 요약기 지시문
 
 ## `baseline.py` — capstone 동치 단일 호출
 - `plan(query, url, elements, history=None) -> dict` — `{explanation, actions, needs_more_elements, elements_used}`. capstone `buildSystemPrompt` 그대로
@@ -69,12 +70,15 @@
 - `delete(session_id: str) -> None` — `session_meta` row 삭제 (대화 로그는 `conversations.delete_session` 책임)
 
 ## `conversations.py` — Postgres 대화 영속화
-- `init() -> None` — startup. 스키마 자동 마이그레이션 (conversations + session_meta)
+- `init() -> None` — startup. 스키마 자동 마이그레이션 (conversations + session_meta). 컬럼 추가는 `MIGRATIONS_SQL` 에 ALTER ... ADD COLUMN IF NOT EXISTS 로 적어둠
 - `close() -> None`
 - `add_message(session_id, role, content) -> None`
 - `get_messages(session_id) -> list[dict]` — 전체, 시간순
 - `get_recent_messages(session_id, limit) -> list[dict]` — 마지막 N개
+- `get_messages_after(session_id, after_id: int | None) -> list[dict]` — `after_id` 보다 큰 id 의 메시지를 시간순 반환. 각 dict 에 id 포함. None 이면 전체. summary 압축 흐름용
+- `get_summary_state(session_id) -> dict` — `{"summary": str | None, "summary_up_to_id": int | None}`. session_meta 행이 없으면 둘 다 None
+- `set_summary(session_id, summary: str, up_to_id: int) -> None` — 압축 요약 갱신. 행 없으면 UPSERT
 - `get_session_summaries(session_ids: list[str]) -> list[dict]` — 각 세션 첫 user 메시지(=제목) + last_url + last_activity
 - `set_last_url(session_id, url) -> None`
 - `get_last_url(session_id) -> str | None`
-- `delete_session(session_id) -> None` — 대화 + 메타 삭제
+- `delete_session(session_id) -> None` — 대화 + 메타 삭제 (요약 컬럼은 session_meta 행과 함께 사라짐)

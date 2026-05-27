@@ -7,7 +7,8 @@
 - `POST /plan/strict` → `PlanResponse` — 모든 click/click_text/type/select 를 `await_*` 로 wrap. `llm.plan_actions_strict` 사용
 - 공통 헬퍼:
   - `_action_from_llm(a: dict, elements: list[DomElement]) -> NavigationStep | None` — LLM JSON → typed Pydantic. index 기반 액션은 elements[idx] 의 xpath 로 변환
-  - `_run_plan(req, plan_fn) -> PlanResponse` — touch session → history (HISTORY_LIMIT=20) → plan_fn → safety.apply → 응답
+  - `_build_history(session_id, current_query) -> (summary, raw_messages)` — DB 의 압축 요약 + 미요약 raw 메시지 분리. 오래된 부분(`RAW_TAIL=6` 보다 더 오래되고 `SUMMARY_TRIGGER=4` 이상 쌓인 미요약 메시지)은 LLM 으로 압축해 `session_meta.summary` 에 저장. 현재 query 와 같은 마지막 user 행은 자동 제거
+  - `_run_plan(req, plan_fn) -> PlanResponse` — touch session → `_build_history` → plan_fn(history, history_summary) → safety.apply → 응답
   - `_defer_action(action)` — strict 모드의 await_* wrapping
 
 ## `query.py`
