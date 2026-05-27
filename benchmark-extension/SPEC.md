@@ -49,8 +49,9 @@ import { callPlan, callBaseline, callJudge, callDomCheck, callDomUpload, callAdm
 
 ### 실행 루프
 - `RUN_MODES = ["eeum", "baseline"]` — 케이스마다 두 모드 연속 실행 (단일 모드 옵션 없음)
-- `runCases(port, {cases, runJudge, eeumEndpoint})` — `eeumEndpoint` 는 eeum 모드가 호출할 엔드포인트 (현재 `/plan` 만 노출. 향후 `/plan/strict` 등 추가 가능). 케이스 순회, 각 케이스 안에서 `RUN_MODES` 만큼 `runSingleCase` 호출. 메시지: `RUN_STARTED` (modes 배열 + eeum_endpoint 포함) / `RUN_PROGRESS` / `RUN_CASE_DONE` / `RUN_FINISHED`. 끝나면 `saveRun(runObj)`
-- `runSingleCase(c, mode, runJudge, eeumEndpoint='/plan') -> result` — URL navigate → snapshotTab (stale 체크) → mode 에 따라 `eeumEndpoint` or `/baseline` → 액션 자동 실행 → `BENCH_PAGE_SUMMARY` → `/judge`. result = `{case_id, category, mode, endpoint, stale, processing_ms, tokens, actions, explanation, post_summary, target_hit, outcome_match, safety_correct, composite, reasoning, judge_tokens, judge_error}` (`category` 는 케이스에서 복사)
+- `runCases(port, {cases, runJudge, eeumEndpoint})` — `eeumEndpoint` 는 eeum 모드가 호출할 엔드포인트 (`/plan` / `/navigate`). 케이스 순회, 각 케이스 안에서 `RUN_MODES` 만큼 `runSingleCase` 호출. 메시지: `RUN_STARTED` (modes 배열 + eeum_endpoint 포함) / `RUN_PROGRESS` / `RUN_CASE_DONE` / `RUN_FINISHED`. 끝나면 `saveRun(runObj)`
+- `runSingleCase(c, mode, runJudge, eeumEndpoint='/plan') -> result` — URL navigate → snapshotTab (stale 체크) → mode 에 따라 `eeumEndpoint` or `/baseline` → `adaptResponseForJudge` → 액션 자동 실행 → `BENCH_PAGE_SUMMARY` → `/judge`. result = `{case_id, category, mode, endpoint, stale, processing_ms, tokens, actions, explanation, post_summary, target_hit, outcome_match, safety_correct, composite, reasoning, judge_tokens, judge_error}` (`category` 는 케이스에서 복사)
+- `adaptResponseForJudge(endpoint, data)` — `/navigate` 응답은 `{target_element, navigation_path, ...}` 구조라 judge / 실행 파이프라인 (`actions` 기대) 과 다르다. **첫 번째 hop 만 actions 로 채워서 흘려보냄** (사용자 요청 — 첫 hop 으로만 판단). 전체 navigation_path 는 `_navigation_path_full` 에 보존. `/plan` 계열은 그대로 통과
 
 `runObj` 구조: `{run_id, started_at, finished_at, modes: ["eeum","baseline"], eeum_endpoint, results: [...2N], summary: {n_cases, by_mode: {eeum: {n, n_scored, avg_*, total_tokens}, baseline: {...}}, total_tokens}}`
 

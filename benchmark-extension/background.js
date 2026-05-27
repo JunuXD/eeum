@@ -384,6 +384,22 @@ async function runCases(port, payload) {
   port.postMessage({ type: "RUN_FINISHED", payload: runObj });
 }
 
+// `/navigate` 는 `{target_element, navigation_path, ...}` 구조라 judge / 실행 파이프라인
+// (`actions` 기대) 과 모양이 다르다. 첫 번째 hop 만 actions 로 채워서 둘 다에 흘려보냄.
+// `/plan` 계열은 이미 `{actions, explanation}` 구조라 그대로 통과.
+function adaptResponseForJudge(endpoint, data) {
+  if (endpoint !== "/navigate") return data;
+  const path = Array.isArray(data?.navigation_path) ? data.navigation_path : [];
+  const firstHop = path.length > 0 ? [path[0]] : [];
+  return {
+    ...data,
+    actions: firstHop,
+    explanation: data?.reasoning || data?.notice || "",
+    needs_more_elements: false,
+    _navigation_path_full: path,
+  };
+}
+
 async function runSingleCase(c, mode, runJudge, eeumEndpoint = "/plan") {
   // 1) 케이스의 URL 로 활성 탭 이동
   const tab = await activeTab();
@@ -416,7 +432,8 @@ async function runSingleCase(c, mode, runJudge, eeumEndpoint = "/plan") {
     });
   } else {
     endpointUsed = eeumEndpoint;
-    systemResponse = await callPlan({ ...reqBody, endpoint: eeumEndpoint });
+    const raw = await callPlan({ ...reqBody, endpoint: eeumEndpoint });
+    systemResponse = adaptResponseForJudge(eeumEndpoint, raw);
   }
 
   // 4) 액션 자동 실행
