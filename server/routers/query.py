@@ -1,19 +1,26 @@
-"""POST /query — DB 가 후보를 만들고 LLM 이 최종 결정.
+"""POST /navigate — DB 가 page 단위 후보를 만들고 LLM 이 최종 결정.
 
 흐름:
   1. 세션 슬라이딩
-  2. cold-start 인덱싱 (현재 DOM 같이 왔으면)
-  3. intent.extract → {keyword, site_hint, value}
-  4. site_rules.lookup_direct_service / (필요 시) official_site.lookup → direct_url
-  5. Qdrant top-30 + 룰 boost → top-5 후보
-  6. top 1~2 후보에 대해 graph.shortest_path 미리 조회 (LLM 컨텍스트)
-  7. query_llm.decide(...) → target_index + navigation_path + reasoning + resolution + notice
-  8. LLM 응답 검증 → QueryResponse. 실패 시 결정적 fallback.
+  2. cold-start 인덱싱 (현재 DOM 같이 왔으면 — page_summary → 1 vector → upsert_state)
+  3. intent.extract → {keyword, site_hint, value, ambiguous, clarifying_question}
+  4. 모호하면 clarifying_question 반환 (검색 skip)
+  5. site_rules.lookup_direct_service / (필요 시) official_site.lookup → direct_url
+  6. Qdrant top-K (page 단위) + 룰 boost → top-5 후보
+  7. top 1~2 후보에 대해 graph.shortest_path 미리 조회 (LLM 컨텍스트)
+  8. query_llm.decide(...) → target_index + navigation_path + reasoning + resolution + notice
+  9. LLM 응답 검증 → QueryResponse. 실패 시 결정적 fallback.
+
+설계 변경 (element → page 임베딩 후):
+  - 후보가 page (state) 단위. payload 에 xpath/tag/text 없음, summary 있음
+  - boost 룰에서 aria/tag 의존 제거. same_state / same_domain / path_keyword 만
+  - same_page 케이스의 click 액션은 클라이언트가 current_elements 에서 매칭 (nav_path=[])
 """
 from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from urllib.parse import urlparse
 
@@ -40,6 +47,7 @@ from services import (
     intent,
     metrics,
     official_site,
+    page_summary,
     query_llm,
     session,
     site_rules,
@@ -60,7 +68,27 @@ _VALID_RESOLUTIONS = {
     "find_link",
     "direct_navigate",
     "official_lookup",
+    "page_explain",
 }
+
+# page-explain 트리거 — query 가 "이 페이지/현재 페이지/여기/이게" 류의 지시 대명사 AND
+# "설명/뭐야/어떤 페이지/요약" 류의 동사·명사 둘 다 포함하면 매칭.
+# 단독 "이" 는 한국어 일반 단어(이메일/이름)에 포함되므로 명시적 결합형만 허용.
+_PAGE_EXPLAIN_DEICTICS_RE = re.compile(
+    r"(?:^|\s)(이\s*페이지|이\s*사이트|이\s*화면|이게|이거|현재\s*페이지|현재\s*화면|여기|지금\s*페이지)"
+)
+_PAGE_EXPLAIN_VERBS_RE = re.compile(
+    r"(설명|뭐\s*야|뭐\s*하|어떤\s*(?:곳|페이지|사이트)|무슨\s*(?:곳|페이지|사이트)|용도|기능|역할|개요|요약)"
+)
+
+
+def _is_page_explain(query: str) -> bool:
+    if not query:
+        return False
+    q = query.strip()
+    return bool(_PAGE_EXPLAIN_DEICTICS_RE.search(q)) and bool(
+        _PAGE_EXPLAIN_VERBS_RE.search(q)
+    )
 
 
 def _registered_domain(url: str) -> str:
@@ -91,12 +119,11 @@ def _hostname(url: str) -> str:
         return ""
 
 
-router = APIRouter(tags=["query"])
+router = APIRouter(tags=["navigate"])
 
 
+# element-level boost 제거. page-level 만 남음.
 _BOOSTS = {
-    "aria_match": 0.30,
-    "tag_actionable": 0.05,
     "same_domain": 0.15,
     "same_state": 0.10,
     "path_keyword": 0.05,
@@ -106,11 +133,6 @@ _BOOSTS = {
 def _boost(hit: dict, keyword: str, current_state_id: str, target_domain: str) -> float:
     extra = 0.0
     kw_l = (keyword or "").lower()
-    aria = (hit.get("aria_label") or "").lower()
-    if kw_l and aria and kw_l in aria:
-        extra += _BOOSTS["aria_match"]
-    if hit.get("tag") in ("button", "a"):
-        extra += _BOOSTS["tag_actionable"]
     if target_domain and _registered_domain(hit.get("url", "")) == target_domain:
         extra += _BOOSTS["same_domain"]
     if hit.get("state_id") == current_state_id:
@@ -123,13 +145,42 @@ def _boost(hit: dict, keyword: str, current_state_id: str, target_domain: str) -
 
 
 def _to_target(hit: dict) -> TargetElement:
+    # page 단위 후보는 xpath/tag/text 가 없다. 빈 문자열로 채움.
     return TargetElement(
         state_id=hit.get("state_id") or "",
         url=hit.get("url") or "",
-        xpath=hit.get("xpath") or "",
-        tag=hit.get("tag") or "",
-        text=hit.get("text", "") or "",
+        xpath="",
+        tag="",
+        text="",
     )
+
+
+def _find_in_page(keyword: str, elements) -> "object | None":
+    """same_page fallback — current_elements 중 keyword 매칭되는 actionable element 찾기.
+
+    button/a 우선, text 또는 aria_label 에 keyword 포함. 가장 짧은 매칭 우선
+    (덜 모호한 후보).
+    """
+    if not keyword or not elements:
+        return None
+    kw_l = keyword.lower()
+    actionable = {"button", "a", "input", "select", "textarea"}
+    best = None
+    best_len = 10**9
+    for el in elements:
+        tag = (getattr(el, "tag", "") or "").lower()
+        if tag not in actionable:
+            continue
+        text = (getattr(el, "text", "") or "").strip()
+        aria = (getattr(el, "aria_label", "") or "").strip()
+        haystack = f"{text} {aria}".lower()
+        if kw_l not in haystack:
+            continue
+        score_len = len(text or aria)
+        if score_len < best_len:
+            best = el
+            best_len = score_len
+    return best
 
 
 def _find_link_to(target_url: str, elements) -> dict | None:
@@ -158,15 +209,46 @@ def _find_link_to(target_url: str, elements) -> dict | None:
     return best
 
 
-@router.post("/query", response_model=QueryResponse)
-async def query(req: QueryRequest) -> QueryResponse:
+@router.post("/navigate", response_model=QueryResponse)
+async def navigate(req: QueryRequest) -> QueryResponse:
     metrics.start()
     t0 = time.perf_counter()
 
     session_id, expires_at = await session.touch_or_create(req.session_id)
     current_state_id = req.current_state_id or ""
 
-    # ── 1) cold-start 보강 ─────────────────────────────────
+    # ── 0) page-explain 패턴 조기 분기 ─────────────────────────
+    # /plan 의 R0 와 동일 의도. /navigate 는 intent.extract → 검색 → LLM 결정자 흐름이라
+    # 시스템 프롬프트 룰이 안 닿으므로 여기서 정규식으로 catch. 현재 페이지 elements 가
+    # 있을 때만 의미가 있으므로 그 경우에만 발동.
+    if (
+        _is_page_explain(req.query)
+        and req.current_url
+        and req.current_elements
+    ):
+        # describe 는 사용자 노출용 평서체. summarize (임베딩 매칭용 — "~하고 싶어" 등
+        # 검색 친화 표현 포함) 와 분리되어 있어야 동어반복이 안 생긴다.
+        description = await page_summary.describe(req.current_url, req.current_elements)
+        return QueryResponse(
+            session_id=session_id,
+            expires_at=expires_at,
+            target_element=TargetElement(
+                state_id=current_state_id,
+                url=req.current_url,
+                xpath="",
+                tag="",
+                text="",
+            ),
+            alternatives=[],
+            navigation_path=[],
+            reasoning="현재 페이지 설명 요청 — 페이지 설명 반환 (page_explain).",
+            resolution="page_explain",
+            notice=description,
+            processing_ms=int((time.perf_counter() - t0) * 1000),
+            tokens=TokenUsage(**metrics.snapshot()),
+        )
+
+    # ── 1) cold-start 보강 (page 단위 1 vector) ───────────────
     if (
         current_state_id
         and req.current_elements
@@ -175,19 +257,14 @@ async def query(req: QueryRequest) -> QueryResponse:
         and not await graph.state_exists(current_state_id)
     ):
         meta = auth.detect(req.current_url, req.current_elements)
-        element_texts = [
-            embedding.element_text(e.tag, e.xpath, e.aria_label, e.text)
-            for e in req.current_elements
-        ]
-        element_vectors = await embedding.embed(element_texts)
-        pairs = [
-            (e.model_dump(), v) for e, v in zip(req.current_elements, element_vectors)
-        ]
-        await vector_store.upsert_elements(
+        summary = await page_summary.summarize(req.current_url, req.current_elements)
+        vector = await embedding.embed_one(summary)
+        await vector_store.upsert_state(
             state_id=current_state_id,
             url=req.current_url,
             dom_hash=req.current_dom_hash,
-            elements_with_vectors=pairs,
+            summary=summary,
+            vector=vector,
             is_login_page=meta["is_login_page"],
             requires_auth=meta["requires_auth"],
         )
@@ -239,7 +316,7 @@ async def query(req: QueryRequest) -> QueryResponse:
         else (_registered_domain(f"http://{site_hint}") if site_hint else "")
     )
 
-    # ── 3) 임베딩 검색
+    # ── 3) 임베딩 검색 (page 단위)
     query_vector = await embedding.embed_one(keyword)
     raw_hits = await vector_store.search(query_vector, top_k=30)
     best_score = float(raw_hits[0].get("score") or 0.0) if raw_hits else 0.0
@@ -468,11 +545,19 @@ def _build_deterministic(
         alternatives = [
             _to_target(c)
             for c in candidates
-            if (c["state_id"], c["xpath"]) != (top["state_id"], top["xpath"])
+            if c["state_id"] != top["state_id"]
         ][:2]
 
         if current_state_id and top["state_id"] == current_state_id:
+            # same_page: current_elements 에서 keyword 매칭으로 click(_text) 1개 채움
             resolution = "same_page"
+            el = _find_in_page(keyword, current_elements)
+            if el is not None:
+                text = (getattr(el, "text", "") or "").strip()
+                if text:
+                    nav_path.append(ClickTextAction(text=text))
+                else:
+                    nav_path.append(ClickAction(xpath=getattr(el, "xpath", "")))
         else:
             if graph_hops and graph_hops[-1].get("to_url") == top.get("url"):
                 for hop in graph_hops:
@@ -501,13 +586,10 @@ def _build_deterministic(
                 nav_path.append(NavigateAction(url=top["url"]))
                 resolution = "official_lookup" if used_official else "direct_navigate"
 
-    # form-input
-    tag_l = (target.tag or "").lower()
-    if value:
-        if tag_l in _INPUT_TAGS:
-            nav_path.append(TypeAction(xpath=target.xpath, value=value))
-        elif tag_l in _SELECT_TAGS:
-            nav_path.append(SelectAction(xpath=target.xpath, value=value))
+    # form-input — page 단위라 target.tag 가 비어있다. value 가 있어도 type/select 액션은
+    # 클라이언트가 도착 페이지에서 처리해야 하므로 여기선 넣지 않는다.
+    # (LLM 결정자 경로에서는 LLM 이 알아서 type/select 를 nav_path 끝에 넣을 수 있음.)
+    _ = value, _INPUT_TAGS, _SELECT_TAGS  # silence linter
 
     # auth notice + wait_for_user
     notice: str | None = None
@@ -576,21 +658,17 @@ def _fallback_reasoning(
     used_direct: bool,
 ) -> str:
     host = _hostname(target.url) or "?"
-    snippet = (target.text or "").strip().replace("\n", " ")
-    if len(snippet) > 24:
-        snippet = snippet[:24] + "…"
-    label = f"'{snippet}'" if snippet else f"<{target.tag or '?'}>"
     src = (
         "site_rules direct"
         if used_direct
         else ("Wikidata 공식 도메인" if used_official else None)
     )
     if resolution == "same_page":
-        return f"현재 페이지에서 '{keyword}' 와 가장 가까운 요소 {label} 선택 (fallback)."
+        return f"현재 페이지가 '{keyword}' 요청과 가장 적합 — 페이지 내 요소는 클라이언트가 매칭 (fallback)."
     if resolution == "graph_path":
-        return f"{host} 의 {label} 로 가는 그래프 경로 {steps}-hop 사용 (fallback)."
+        return f"{host} 까지 그래프 경로 {steps}-hop 사용 (fallback)."
     if resolution == "find_link":
-        return f"현재 페이지 링크로 {host} 의 {label} 로 이동 (fallback)."
+        return f"현재 페이지 링크로 {host} 로 이동 (fallback)."
     if resolution == "official_lookup":
         return f"{src or '공식 도메인'} 으로 {host} 직접 navigate (fallback)."
     return f"인덱스/그래프 부족 — {host} 로 navigate 폴백."

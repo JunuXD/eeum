@@ -1,3 +1,11 @@
+"""Qdrant — page (state) 단위 벡터 저장.
+
+1 state = 1 point. vector 는 페이지 요약(`page_summary.summarize`)의 임베딩.
+DOM element 단위 인덱싱은 더 이상 하지 않는다. 그래프 edge 의 trigger 와
+클라이언트가 매번 보내주는 `current_elements` 로 element-level 정보는 충분.
+"""
+from __future__ import annotations
+
 import uuid
 
 from qdrant_client import AsyncQdrantClient
@@ -7,6 +15,8 @@ from core.config import settings
 
 
 _client: AsyncQdrantClient | None = None
+# state_id 와 point id 를 deterministic 하게 매핑 — 같은 state 재업로드 시 자동 overwrite
+_POINT_ID_NS = uuid.UUID("3f2504e0-4f89-11d3-9a0c-0305e82c3301")
 
 
 def _qdrant() -> AsyncQdrantClient:
@@ -14,6 +24,10 @@ def _qdrant() -> AsyncQdrantClient:
     if _client is None:
         _client = AsyncQdrantClient(url=settings.qdrant_url)
     return _client
+
+
+def _point_id(state_id: str) -> str:
+    return str(uuid.uuid5(_POINT_ID_NS, state_id))
 
 
 async def ensure_collection() -> None:
@@ -36,57 +50,35 @@ async def ensure_collection() -> None:
     )
 
 
-async def upsert_elements(
+async def upsert_state(
     state_id: str,
     url: str,
     dom_hash: str,
-    elements_with_vectors: list[tuple[dict, list[float]]],
+    summary: str,
+    vector: list[float],
     is_login_page: bool = False,
     requires_auth: bool = False,
 ) -> int:
-    if not elements_with_vectors:
-        return 0
+    """state 1개 = point 1개. 같은 state_id 면 id 충돌로 overwrite."""
     client = _qdrant()
-
-    await client.delete(
+    await client.upsert(
         collection_name=settings.qdrant_collection,
-        points_selector=qmodels.FilterSelector(
-            filter=qmodels.Filter(
-                must=[
-                    qmodels.FieldCondition(
-                        key="state_id",
-                        match=qmodels.MatchValue(value=state_id),
-                    )
-                ]
-            )
-        ),
-    )
-
-    points = []
-    for element, vector in elements_with_vectors:
-        points.append(
+        points=[
             qmodels.PointStruct(
-                id=str(uuid.uuid4()),
+                id=_point_id(state_id),
                 vector=vector,
                 payload={
                     "state_id": state_id,
                     "url": url,
                     "dom_hash": dom_hash,
-                    "xpath": element["xpath"],
-                    "tag": element["tag"],
-                    "text": element.get("text", ""),
-                    "aria_label": element.get("aria_label"),
-                    "role": element.get("role"),
+                    "summary": summary,
                     "is_login_page": is_login_page,
                     "requires_auth": requires_auth,
                 },
             )
-        )
-    await client.upsert(
-        collection_name=settings.qdrant_collection,
-        points=points,
+        ],
     )
-    return len(points)
+    return 1
 
 
 async def search(query_vector: list[float], top_k: int = 5) -> list[dict]:

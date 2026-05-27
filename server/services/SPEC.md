@@ -11,23 +11,27 @@
 ## `embedding.py` — OpenAI 임베딩 + metrics 통합
 - `embed(texts: list[str]) -> list[list[float]]` — 다건. 빈 입력은 `[]`. usage 자동 push
 - `embed_one(text: str) -> list[float]` — 1건 wrapper
-- `element_text(tag, xpath, aria_label, text) -> str` — DOM 요소 → 임베딩 입력 텍스트. xpath 는 제외
 
-## `intent.py` — `/query` 키워드 추출 + 모호도 판정
+## `page_summary.py` — 페이지 단위 요약 + 설명 (두 용도 분리)
+- `summarize(url: str, elements) -> str` — **Qdrant 임베딩 입력용**. 검색 친화적 키워드/동의어 ("~하고 싶어", "장바구니/카트/cart") 포함하도록 prompt 명시. SUMMARY_MODEL (기본 `gpt-4.1-nano`) 1회 호출. 길이 가변. 실패 시 fallback (URL + 짧은 텍스트 조합)
+- `describe(url: str, elements) -> str` — **사용자 노출용 (page-explain 응답)**. 평서체 2~4문장. 검색용 동의어 나열·"~하고 싶어"류 사용자 의도 모방 표현 금지. summarize 와 동일 모델 호출. 동어반복 없는 자연스러운 페이지 설명. `/navigate` 의 `resolution=page_explain` 분기에서 사용. 실패 시 fallback (URL + 요소 텍스트 일부)
+
+## `intent.py` — `/navigate` 키워드 추출 + 모호도 판정
 - `extract(query: str) -> dict` — `{keyword, site_hint, value, ambiguous, clarifying_question}`. 짧은 chat 호출(temp=0).
   - `value`: 검색/입력 의도 시 사용자가 입력하려는 값 (form-input)
-  - `ambiguous=true` + `clarifying_question`: 지시 대명사뿐 / 단어 하나로 의도 광범위 / 사이트 후보 다수 / 동작 미정 등일 때. `/query` 가 이 경우 검색 건너뛰고 재질문 응답 (resolution=needs_clarification)
+  - `ambiguous=true` + `clarifying_question`: 지시 대명사뿐 / 단어 하나로 의도 광범위 / 사이트 후보 다수 / 동작 미정 등일 때. `/navigate` 가 이 경우 검색 건너뛰고 재질문 응답 (resolution=needs_clarification)
   - JSON 실패 시 query 그대로 반환 (ambiguous=False)
 
-## `query_llm.py` — `/query` 최종 결정자 (LLM 1회)
-- `decide(*, query, keyword, value, site_hint, candidates, graph_hops, current_url, current_state_id, current_elements, direct_url, used_direct, used_official) -> dict` — LLM 에 후보 리스트 + 그래프 hops + 현재 페이지 elements + fallback_url 컨텍스트를 주고 JSON 한 덩어리로 결정 받음. 응답: `{target_index, navigation_path, reasoning, resolution, notice}`
+## `query_llm.py` — `/navigate` 최종 결정자 (LLM 1회)
+- `decide(*, query, keyword, value, site_hint, candidates, graph_hops, current_url, current_state_id, current_elements, direct_url, used_direct, used_official) -> dict` — LLM 에 **page 단위 후보 리스트 (summary 포함)** + 그래프 hops + 현재 페이지 elements + fallback_url 컨텍스트를 주고 JSON 한 덩어리로 결정 받음. 응답: `{target_index, navigation_path, reasoning, resolution, notice}`
 - 환각 방지: `target_index` 는 후보 인덱스 한정, click(_text) xpath/text 는 graph_hops 또는 current_page.elements 의 값에서만 골라쓰도록 system prompt 명시
+- same_page 일 때 navigation_path 는 빈 배열 [] (클라이언트가 current_elements 매칭)
 - JSON 파싱/검증 실패 시 caller (query.py) 가 결정적 fallback 으로 자동 전환
 
 ## `llm.py` — `/plan` 계열 메인 LLM 호출
 - `plan_actions(query, url, elements, max_elements=50, history=None) -> dict` — 풀 파이프라인: element_ranker → few-shot → site_rules → official_hint → chat. 결과에 `elements_used` 같이 반환
 - `plan_actions_strict(query, url, elements, max_elements=50, history=None) -> dict` — STRICT_SYSTEM_PROMPT 만. site_rules / few-shot 미사용
-- `BASE_SYSTEM_PROMPT` / `STRICT_SYSTEM_PROMPT` — 상수. S1~S4 + R1~R9
+- `BASE_SYSTEM_PROMPT` / `STRICT_SYSTEM_PROMPT` — 상수. S1~S4 + R0~R9. R0 = page-explain 패턴 ("이 페이지 뭐야?" 류) catch → `actions=[]` + explanation 에 DOM/URL 기반 한국어 짧은 요약. 무행동 모드
 
 ## `baseline.py` — 단일 LLM 호출 (벤치 비교용)
 - `plan(query, url, elements, history=None) -> dict` — `{explanation, actions, needs_more_elements, elements_used}`. RAG/그래프/safety 없음, 시스템 프롬프트는 한국어 원문 고정
@@ -40,7 +44,7 @@
 - `detect(url, elements) -> {is_login_page: bool, requires_auth: bool}`
   - `is_login_page`: URL 에 `/login`/`/signin` 등 OR `<input type=password>` + 짧은 폼(≤12) + 로그인 키워드 1+
   - `requires_auth`: URL path 가 `/mypage`/`/account`/`/cart`/`/orders` 등 패턴. 로그인 페이지 자체는 False
-- `/dom/upload` 와 `/query` cold-start 인덱싱 양쪽에서 호출 → Qdrant payload + Neo4j State 노드 속성으로 저장
+- `/dom/upload` 와 `/navigate` cold-start 인덱싱 양쪽에서 호출 → Qdrant payload + Neo4j State 노드 속성으로 저장
 
 ## `safety.py` — 결정적 안전 게이트 (`/plan` 후처리)
 - `is_dangerous_target(el: DomElement) -> bool` — button/a 텍스트에 S1 키워드(발급/신청/결제/...) 포함
@@ -66,10 +70,10 @@
 - `lookup(query: str) -> str | None` — query 핵심어 → Wikidata SEARCH → P856(official website) 추출. cross-site 의도 + 인덱스 cold 일 때만 호출
 - `reset_cache() -> None`
 
-## `vector_store.py` — Qdrant
+## `vector_store.py` — Qdrant (page 단위)
 - `ensure_collection() -> None` — startup. 컬렉션 없으면 생성 (cosine, dim 1536, payload index `state_id`)
-- `upsert_elements(state_id, url, dom_hash, elements_with_vectors, is_login_page=False, requires_auth=False) -> int` — 같은 state_id 기존 포인트 삭제 후 재적재. payload 에 auth 메타 포함. 반환: 적재 수
-- `search(query_vector: list[float], top_k=5) -> list[dict]` — `{score, state_id, url, xpath, tag, text, ...}` 리스트
+- `upsert_state(state_id, url, dom_hash, summary, vector, is_login_page=False, requires_auth=False) -> int` — **1 state = 1 point**. point id 는 state_id 의 UUIDv5 → 자동 overwrite. payload: `{state_id, url, dom_hash, summary, is_login_page, requires_auth}`. 반환: 항상 1
+- `search(query_vector: list[float], top_k=5) -> list[dict]` — `{score, state_id, url, dom_hash, summary, is_login_page, requires_auth}` 리스트
 
 ## `graph.py` — Neo4j
 - `ensure_constraints() -> None` — startup. `State.state_id` UNIQUE

@@ -4,7 +4,7 @@
   - is_login_page: 페이지 자체가 로그인 폼인가 (password input + 짧은 폼)
   - requires_auth: 로그인 후에만 보이는 페이지로 추정 (URL path heuristic)
 
-자동 휴리스틱이라 false positive 가능. /query 응답에서 "필요할 수 있음" 정도의
+자동 휴리스틱이라 false positive 가능. /navigate 응답에서 "필요할 수 있음" 정도의
 hint 로만 사용. site_rules.yaml 의 사이트별 규칙으로 보강 가능.
 """
 from __future__ import annotations

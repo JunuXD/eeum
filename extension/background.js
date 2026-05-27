@@ -55,9 +55,9 @@ async function registerKnownSession(session_id) {
 // ── 플래닝 엔드포인트 선택 ─────────────────────────────────
 // /plan       — 자동 실행 + 안전 게이트 (기본)
 // /plan/strict — 모든 액션 사용자 위임 (await_*)
-// /query      — Qdrant + Neo4j 경로 탐색 (DB 사전 적재 필요, 실험중)
+// /navigate   — Qdrant + Neo4j 경로 탐색 (DB 사전 적재 필요, 실험중)
 const DEFAULT_ENDPOINT = "/plan";
-const VALID_ENDPOINTS = new Set(["/plan", "/plan/strict", "/query"]);
+const VALID_ENDPOINTS = new Set(["/plan", "/plan/strict", "/navigate"]);
 
 async function getPlanningEndpoint() {
   const { planning_endpoint } = await chrome.storage.local.get("planning_endpoint");
@@ -68,7 +68,7 @@ async function getPlanningEndpoint() {
 }
 
 function deferClickAction(a) {
-  // /query 결과나 strict 외 경로에서도 자동 click 을 막아야 할 때 쓰는 헬퍼.
+  // /navigate 결과나 strict 외 경로에서도 자동 click 을 막아야 할 때 쓰는 헬퍼.
   if (a.type === "click") return { type: "await_click", xpath: a.xpath };
   if (a.type === "click_text") return { type: "await_click_text", text: a.text };
   if (a.type === "type") return { type: "await_type", xpath: a.xpath, value: a.value };
@@ -252,10 +252,10 @@ async function callPlan(query, snapshot) {
   const sess = await getSession();
   const endpoint = await getPlanningEndpoint();
 
-  if (endpoint === "/query") {
-    // QueryResponse → 통일된 plan 형식으로 어댑트.
+  if (endpoint === "/navigate") {
+    // NavigateResponse → 통일된 plan 형식으로 어댑트.
     // 모든 클릭은 await_click 으로 위임(자동 클릭 안 함).
-    const data = await postJSON("/query", {
+    const data = await postJSON("/navigate", {
       session_id: sess.session_id,
       query,
       current_state_id: snapshot.state_id,
@@ -272,6 +272,17 @@ async function callPlan(query, snapshot) {
         session_id: data.session_id,
         expires_at: data.expires_at,
         explanation: `❓ ${data.notice || "요청을 좀 더 구체적으로 알려주실 수 있을까요?"}`,
+        actions: [],
+        needs_more_elements: false,
+      };
+    }
+
+    // 현재 페이지 설명 요청 — notice 에 요약, 어떤 액션도 실행하지 않음.
+    if (data.resolution === "page_explain") {
+      return {
+        session_id: data.session_id,
+        expires_at: data.expires_at,
+        explanation: data.notice || "현재 페이지 정보를 확인했습니다.",
         actions: [],
         needs_more_elements: false,
       };

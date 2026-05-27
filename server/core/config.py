@@ -12,6 +12,8 @@ class Settings(BaseSettings):
     # gpt-4.1-nano: non-reasoning + 가장 저렴. judge 단순 채점에 충분.
     # 필요 시 .env 에서 JUDGE_MODEL=... 로 override.
     judge_model: str = "gpt-4.1-nano"
+    # /dom/upload + /navigate cold-start 시 페이지 요약 생성용. 저렴한 모델 권장.
+    summary_model: str = "gpt-4.1-nano"
 
     qdrant_url: str = "http://qdrant:6333"
     qdrant_collection: str = "dom_elements"

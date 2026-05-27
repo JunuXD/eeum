@@ -6,7 +6,7 @@ from models.schemas import (
     DomUploadRequest,
     DomUploadResponse,
 )
-from services import auth, embedding, graph, session, vector_store
+from services import auth, embedding, graph, page_summary, session, vector_store
 
 
 router = APIRouter(prefix="/dom", tags=["dom"])
@@ -28,17 +28,16 @@ async def upload(req: DomUploadRequest) -> DomUploadResponse:
     session_id, expires_at = await session.touch_or_create(req.session_id)
 
     meta = auth.detect(req.url, req.elements)
-    texts = [
-        embedding.element_text(e.tag, e.xpath, e.aria_label, e.text)
-        for e in req.elements
-    ]
-    vectors = await embedding.embed(texts)
-    pairs = [(e.model_dump(), v) for e, v in zip(req.elements, vectors)]
-    stored = await vector_store.upsert_elements(
+
+    # 페이지 단위 요약 → 1 vector → state-level upsert
+    summary = await page_summary.summarize(req.url, req.elements)
+    vector = await embedding.embed_one(summary)
+    stored = await vector_store.upsert_state(
         state_id=req.state_id,
         url=req.url,
         dom_hash=req.dom_hash,
-        elements_with_vectors=pairs,
+        summary=summary,
+        vector=vector,
         is_login_page=meta["is_login_page"],
         requires_auth=meta["requires_auth"],
     )

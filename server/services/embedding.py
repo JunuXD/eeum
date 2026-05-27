@@ -30,13 +30,3 @@ async def embed(texts: list[str]) -> list[list[float]]:
 async def embed_one(text: str) -> list[float]:
     vectors = await embed([text])
     return vectors[0]
-
-
-def element_text(tag: str, xpath: str, aria_label: str | None, text: str) -> str:
-    # xpath는 의미가 없어 임베딩 입력에서 제외. 시그니처는 호환을 위해 유지.
-    parts: list[str] = []
-    if aria_label:
-        parts.append(aria_label)
-    if text:
-        parts.append(text)
-    return f"{tag}: {' '.join(parts)}" if parts else tag

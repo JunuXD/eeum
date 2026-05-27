@@ -177,6 +177,8 @@ class QueryResponse(BaseModel):
     # find_link: 현재 페이지 elements 에서 target host 향한 링크 click
     # direct_navigate: 그래프 비고 link 도 없어서 navigate 폴백
     # official_lookup: site_rules / Wikidata 로 호스트 찾아 navigate
+    # needs_clarification: 의도 모호 → notice 에 재질문, navigation_path=[]
+    # page_explain: 현재 페이지 설명 요청 → notice 에 요약, navigation_path=[]
     resolution: Literal[
         "same_page",
         "graph_path",
@@ -184,6 +186,7 @@ class QueryResponse(BaseModel):
         "direct_navigate",
         "official_lookup",
         "needs_clarification",
+        "page_explain",
     ] = "same_page"
     processing_ms: int = 0
     tokens: TokenUsage = Field(default_factory=TokenUsage)

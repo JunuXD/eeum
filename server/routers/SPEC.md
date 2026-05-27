@@ -10,16 +10,18 @@
   - `_run_plan(req, plan_fn) -> PlanResponse` — touch session → history (HISTORY_LIMIT=20) → plan_fn → safety.apply → 응답
   - `_defer_action(action)` — strict 모드의 await_* wrapping
 
-## `query.py`
-- `POST /query` → `QueryResponse` — **LLM 결정자 기반**. DB 는 후보를 만들고 LLM (`query_llm.decide`) 이 최종 target + navigation_path + reasoning + resolution + notice 작성. LLM 실패 시 결정적 fallback (`_build_deterministic`).
+## `query.py` (라우트는 `/navigate`)
+- `POST /navigate` → `QueryResponse` — **LLM 결정자 기반 + page 단위 검색**. DB 는 page 단위 후보를 만들고 LLM (`query_llm.decide`) 이 최종 target + navigation_path + reasoning + resolution + notice 작성. LLM 실패 시 결정적 fallback (`_build_deterministic`).
   - 의도 계층: `intent.extract` → `site_rules.lookup_direct_service` (정확 매칭 시 override) → 검색 약하고 (best_score < 0.55) hint 없을 때 `official_site.lookup` (Wikidata)
-  - Qdrant top-30 → 룰 boost re-rank → top-5 후보로 LLM 에 입력
-  - re-rank boost: aria_match +0.30, tag_actionable +0.05, same_domain +0.15, same_state +0.10, path_keyword +0.05
+  - Qdrant top-30 (1 state = 1 point) → 룰 boost re-rank → top-5 후보로 LLM 에 입력
+  - re-rank boost (page-level 만): same_domain +0.15, same_state +0.10, path_keyword +0.05
   - top 1~2 후보에 대해 `graph.shortest_path` 미리 조회 → LLM 컨텍스트
-  - `current_elements` 동봉되고 인덱스 cold 면 즉석 upsert (auth meta 포함)
+  - `current_elements` 동봉되고 인덱스 cold 면 `page_summary.summarize` + `embedding.embed_one` + `upsert_state` 즉석 실행
   - 404: 후보도 fallback_url 도 없을 때만
-  - `resolution`: `same_page` / `graph_path` / `find_link` / `direct_navigate` / `official_lookup` / `needs_clarification`
+  - `resolution`: `same_page` (nav_path=[]) / `graph_path` / `find_link` / `direct_navigate` / `official_lookup` / `needs_clarification` / `page_explain`
+  - same_page 일 때 nav_path 는 빈 배열 → 클라이언트가 current_elements 에서 매칭
   - **intent 가 ambiguous=true 면** 검색·LLM 결정자 건너뛰고 `needs_clarification` 응답 즉시 반환 (notice = 사용자에게 다시 물을 한 줄)
+  - **query 가 page-explain 패턴 (`_is_page_explain`)** 이면 intent.extract / 검색 / LLM 결정자 전부 건너뛰고 `page_summary.describe(current_url, current_elements)` 1회 호출 → `resolution="page_explain"`, `navigation_path=[]`, `notice=설명` 으로 즉시 반환. 지시 대명사 ("이 페이지/현재 페이지/이게/이거/여기" 등) + 동사 ("설명/뭐야/어떤 곳/요약" 등) 둘 다 매칭해야 발동. `describe` 는 임베딩 매칭용 `summarize` 와 분리된 사용자 노출 프롬프트 — "~하고 싶어"류 동어반복 방지. /plan 의 R0 룰과 의도 동일
 - 핵심 함수:
   - `_build_from_llm(decision, candidates, ...)` — LLM JSON → QueryResponse. target_index 검증, 액션 Pydantic 파싱
   - `_build_deterministic(...)` — LLM 호출 실패 시 폴백. 룰 기반 target 선택 + nav path + auth notice
@@ -35,7 +37,7 @@
 
 ## `dom.py` (prefix `/dom`)
 - `POST /dom/check` → `DomCheckResponse` — Neo4j `State` 노드 존재 여부 → `cache_miss` bool
-- `POST /dom/upload` → `DomUploadResponse` — `auth.detect` → 요소 임베딩 → Qdrant upsert + Neo4j upsert_state (auth 메타 포함) + (referrer 있으면) add_edge
+- `POST /dom/upload` → `DomUploadResponse` — `auth.detect` → `page_summary.summarize` (LLM 1회) → `embedding.embed_one` (페이지 임베딩 1회) → `vector_store.upsert_state` + Neo4j `upsert_state` + (referrer 있으면) `add_edge`. `stored` 는 항상 0 또는 1 (page 단위)
 
 ## `admin.py` (prefix `/admin`)
 - `POST /admin/reset` → dict — Qdrant 컬렉션 드롭&재생성 + Neo4j 전체 DETACH DELETE. 세션/대화는 보존
