@@ -456,7 +456,8 @@ async def crawl(args) -> None:
     skip_re = re.compile(args.skip_url_regex) if args.skip_url_regex else None
     server = None if args.dry_run else Server(args.server)
 
-    queue: deque[tuple[str, str | None, str | None]] = deque([(args.seed, None, None)])
+    # 큐 항목: (url, referrer_state_id, trigger_xpath, depth)
+    queue: deque[tuple[str, str | None, str | None, int]] = deque([(args.seed, None, None, 0)])
     queued = {_dedup_key(args.seed)}
     seen_states: set[str] = set()
     pages = uploaded = skipped = errors = blocked = empty = 0
@@ -489,16 +490,30 @@ async def crawl(args) -> None:
             owns_browser = True
 
         while queue and pages < args.max_pages:
-            url, referrer_sid, trigger_xpath = queue.popleft()
-            try:
-                resp = await page.goto(url, wait_until="domcontentloaded",
-                                       timeout=args.timeout * 1000)
-            except Exception as e:
-                if _browser_dead(e, page):
-                    print(f"  ⛔ 브라우저/페이지가 닫힘 — 크롤 중단 ({type(e).__name__})")
+            url, referrer_sid, trigger_xpath, depth = queue.popleft()
+            # goto — 일시적 실패(타임아웃 등)는 재시도. 브라우저 닫힘은 즉시 중단.
+            resp = None
+            dead = failed = False
+            for attempt in range(args.retries + 1):
+                try:
+                    resp = await page.goto(url, wait_until="domcontentloaded",
+                                           timeout=args.timeout * 1000)
+                    failed = False
                     break
+                except Exception as e:
+                    if _browser_dead(e, page):
+                        dead = True
+                        break
+                    failed = True
+                    last_err = type(e).__name__
+                    if attempt < args.retries:
+                        await page.wait_for_timeout(800)  # 잠깐 쉬고 재시도
+            if dead:
+                print(f"  ⛔ 브라우저/페이지가 닫힘 — 크롤 중단")
+                break
+            if failed:
                 errors += 1
-                print(f"  ✗ goto 실패: {url}  ({type(e).__name__})")
+                print(f"  ✗ goto 실패(재시도 {args.retries}회): {url}  ({last_err})")
                 continue
             if resp is not None and resp.status >= 400:
                 if resp.status in (401, 403, 429, 503):  # 안티봇이 흔히 쓰는 상태코드
@@ -579,23 +594,25 @@ async def crawl(args) -> None:
             # 링크 추종 (BFS) — 큐 추가.
             # 페이지당 상한을 두면 허브(링크 수백 개)가 예산을 독식하지 않고
             # BFS 가 깊이까지 퍼져서 다단계 경로(2~3 hop)가 생긴다.
-            added = 0
-            for absu, xp in resolve_links(landed, elements):
-                if args.max_links_per_page and added >= args.max_links_per_page:
-                    break
-                if not in_scope(absu):
-                    continue
-                if skip_re and skip_re.search(absu):
-                    continue  # 콘텐츠 페이지(기사/상세) 제외
-                key = _dedup_key(absu)
-                if key in queued:
-                    continue
-                queued.add(key)
-                queue.append((absu, state_id, xp))
-                added += 1
+            # --max-depth 도달 시 더 깊이 안 감.
+            if not (args.max_depth and depth >= args.max_depth):
+                added = 0
+                for absu, xp in resolve_links(landed, elements):
+                    if args.max_links_per_page and added >= args.max_links_per_page:
+                        break
+                    if not in_scope(absu):
+                        continue
+                    if skip_re and skip_re.search(absu):
+                        continue  # 콘텐츠 페이지(기사/상세) 제외
+                    key = _dedup_key(absu)
+                    if key in queued:
+                        continue
+                    queued.add(key)
+                    queue.append((absu, state_id, xp, depth + 1))
+                    added += 1
 
             # 클릭 확장 (--click) — 안전 버튼만 눌러 SPA/숨은 전환 발견
-            if args.click:
+            if args.click and not (args.max_depth and depth >= args.max_depth):
                 cands = click_candidates(elements)
                 nav_links, spa_states = await click_expand(
                     page, landed, norm_url, state_id, cands,
@@ -610,7 +627,7 @@ async def crawl(args) -> None:
                     if key in queued:
                         continue
                     queued.add(key)
-                    queue.append((absu, state_id, xp))
+                    queue.append((absu, state_id, xp, depth + 1))
                 for s_url, s_hash, s_els, xp in spa_states:
                     s_sid = make_state_id(s_url, s_hash)
                     if s_sid in seen_states:
@@ -677,6 +694,10 @@ def main(argv=None):
     p.add_argument("--settle", type=int, default=600, help="goto 후 동적 콘텐츠 정착 대기 (ms)")
     p.add_argument("--timeout", type=int, default=60,
                    help="goto 타임아웃 (초). 무거운 정부/SPA 사이트 대비 기본 60")
+    p.add_argument("--retries", type=int, default=1,
+                   help="goto 일시적 실패 시 재시도 횟수 (브라우저 닫힘은 즉시 중단). 기본 1")
+    p.add_argument("--max-depth", type=int, default=0,
+                   help="seed 로부터 BFS 깊이 상한 (0=무제한). 그래프 모양 통제용")
     p.add_argument("--headed", action="store_true", help="브라우저 창 띄우기 (디버깅)")
     p.add_argument("--cdp", default=None,
                    help="진짜 크롬에 attach (예: http://localhost:9222). 헤드리스 대신 실제 브라우저·로그인 세션으로 크롤 → 봇 차단 통과율↑. 크롬을 --remote-debugging-port=9222 로 먼저 실행할 것")
