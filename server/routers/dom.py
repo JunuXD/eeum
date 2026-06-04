@@ -30,7 +30,7 @@ async def upload(req: DomUploadRequest) -> DomUploadResponse:
     meta = auth.detect(req.url, req.elements)
 
     # 페이지 단위 요약 → 1 vector → state-level upsert
-    summary = await page_summary.summarize(req.url, req.elements)
+    summary = await page_summary.summarize(req.url, req.elements, req.page_text)
     vector = await embedding.embed_one(summary)
     stored = await vector_store.upsert_state(
         state_id=req.state_id,

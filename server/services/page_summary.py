@@ -84,13 +84,19 @@ def _format_elements(url: str, elements) -> str:
     return "\n".join(lines)
 
 
-async def summarize(url: str, elements) -> str:
-    """페이지 요약 1회 LLM 호출. 실패 시 fallback (URL+가장 긴 텍스트 몇 개)."""
-    if not elements:
+async def summarize(url: str, elements, page_text: str | None = None) -> str:
+    """페이지 요약 1회 LLM 호출. 실패 시 fallback (URL+가장 긴 텍스트 몇 개).
+
+    page_text: 페이지 제목/헤딩/활성 메뉴 텍스트. 있으면 요약 입력 맨 앞에 넣어
+    "이 페이지가 무엇인지"(전입신고/IT섹션 등) 식별력을 높인다.
+    """
+    if not elements and not page_text:
         # 빈 페이지는 URL 자체만으로 임베딩
         return f"페이지: {url} (인터랙션 요소 없음)"
 
     user_msg = _format_elements(url, elements)
+    if page_text and page_text.strip():
+        user_msg = f"[페이지 제목/헤딩] {page_text.strip()[:400]}\n" + user_msg
     try:
         response = await _openai().chat.completions.create(
             model=settings.summary_model,

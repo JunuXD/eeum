@@ -36,6 +36,9 @@ class DomUploadRequest(BaseModel):
     referrer_state_id: str | None = None
     trigger_xpath: str | None = None
     elements: list[DomElement]
+    # 페이지 제목/헤딩(h1~h3)/활성 메뉴 텍스트. dom_hash 와 무관(state_id 호환 유지),
+    # 요약 LLM 입력에만 사용해 "이 페이지가 무엇인지"(전입신고/IT섹션 등) 식별력↑.
+    page_text: str | None = None
 
 
 class DomUploadResponse(BaseModel):
