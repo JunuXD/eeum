@@ -60,3 +60,6 @@ redis_data/
 
 # Claude
 .claude/
+
+# 크롤러 런타임 출력 (머신별로 달라짐)
+server/tools/blocked_sites.txt

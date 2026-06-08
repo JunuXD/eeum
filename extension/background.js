@@ -419,6 +419,19 @@ async function navigateTabAndWait(tabId, url, timeoutMs = 15000) {
   });
 }
 
+// await_click 등으로 사용자가 클릭해 페이지가 전환된 뒤, 새 페이지 로드 완료를 기다린다.
+// 네비게이션은 사용자 클릭이 유발하므로 onUpdated 이벤트 타이밍 경쟁을 피하려 폴링:
+// 탭 URL 이 클릭 전(prevUrl)과 달라지고 status=complete 가 될 때까지.
+async function waitForNavigation(tabId, prevUrl, timeoutMs = 15000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const t = await chrome.tabs.get(tabId).catch(() => null);
+    if (t && t.status === "complete" && t.url && t.url !== prevUrl) return true;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  return false;
+}
+
 async function handleRestrictedPage(tabId, query, port) {
   // 현재 페이지 elements 없이 의도만 보내 navigate 의도 추출
   const response = await callPlan(query, { url: "", elements: [] });
@@ -481,6 +494,7 @@ async function runActions(actions, tabId, port) {
     // restricted 페이지(chrome://newtab 등)에서는 content script 주입 불가.
     // navigate 만 chrome.tabs.update 로 직접 처리하고, 그 외 액션은 에러.
     const tabInfo = await chrome.tabs.get(tabId).catch(() => null);
+    const beforeUrl = tabInfo?.url || "";  // 전환 감지용 (클릭 전 URL)
     const onRestricted = isRestrictedUrl(tabInfo?.url);
 
     let result;
@@ -516,6 +530,17 @@ async function runActions(actions, tabId, port) {
         type: "EXECUTE_ACTION",
         payload: { action },
       });
+
+      // await_click 으로 페이지가 전환되면 content script unload 로 응답이 유실될 수 있다.
+      // 응답이 없는데 클릭류 액션이고 탭이 실제로 전환됐으면 성공으로 복구 (에러 중단 방지).
+      if (
+        !result &&
+        (action.type === "await_click" || action.type === "await_click_text")
+      ) {
+        if (await waitForNavigation(tabId, beforeUrl, 5000)) {
+          result = { ok: true, navigated: true, userClicked: true };
+        }
+      }
 
       runtime.awaitingInputTabId = null;
     }
@@ -563,7 +588,12 @@ async function runActions(actions, tabId, port) {
     port?.postMessage({ type: "ACTION_DONE", payload: { stepIndex: i } });
 
     if (result.navigated) {
-      await new Promise((r) => setTimeout(r, 1500));
+      // 페이지 전환 — 새 페이지 로드 완료를 기다리고 content script 를 재주입한 뒤
+      // 다음 단계 진행. 이게 없으면 전환으로 content script 가 죽어 남은 단계가
+      // 실행되지 못하고 멈춘다 (다단계 graph_path 가 1단계에서 끊기던 원인).
+      await waitForNavigation(tabId, beforeUrl);
+      await ensureContentScript(tabId);
+      await new Promise((r) => setTimeout(r, 700));  // content script 정착
     } else {
       await new Promise((r) => setTimeout(r, CFG.ACTION_DELAY_MS));
     }
