@@ -40,6 +40,29 @@ async def state_exists(state_id: str) -> bool:
         return await result.single() is not None
 
 
+async def resolve_start(state_id: str, url: str | None) -> str | None:
+    """길찾기 출발 노드 해석.
+
+    1순위: state_id(url+dom_hash) 정확 일치 — 정적 페이지·SPA 상태 구분 유지.
+    2순위: 같은 URL 의 노드 (나가는 엣지가 가장 많은 것) — 콘텐츠 허브(홈/뉴스 등)는
+           dom_hash 가 매번 흔들려 1순위가 실패하므로 URL 로 폴백해 출발점을 잡는다.
+    반환: 그래프에 실제 존재하는 state_id, 없으면 None.
+    """
+    if state_id and await state_exists(state_id):
+        return state_id
+    if not url:
+        return None
+    async with _drv().session() as session:
+        result = await session.run(
+            "MATCH (a:State {url: $url}) "
+            "RETURN a.state_id AS sid, COUNT { (a)-[:NAVIGATES_TO]->() } AS out "
+            "ORDER BY out DESC LIMIT 1",
+            url=url,
+        )
+        rec = await result.single()
+        return rec["sid"] if rec else None
+
+
 async def upsert_state(
     state_id: str,
     url: str,

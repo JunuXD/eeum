@@ -136,10 +136,12 @@ _BOOSTS = {
     "same_domain": 0.15,
     "same_state": 0.10,
     "path_keyword": 0.05,
+    "summary_keyword": 0.11,  # 요약에 질의 토큰이 들어있으면 토큰당 가산 (최대 2)
 }
 
 
-def _boost(hit: dict, keyword: str, current_state_id: str, target_domain: str) -> float:
+def _boost(hit: dict, keyword: str, current_state_id: str, target_domain: str,
+           query: str = "") -> float:
     extra = 0.0
     kw_l = (keyword or "").lower()
     if target_domain and _registered_domain(hit.get("url", "")) == target_domain:
@@ -150,6 +152,14 @@ def _boost(hit: dict, keyword: str, current_state_id: str, target_domain: str) -
         path = (urlparse(hit.get("url", "")).path or "").lower()
         if kw_l in path:
             extra += _BOOSTS["path_keyword"]
+        # 요약 텍스트에 질의 토큰이 실제로 등장하면 가산 — "그 주제를 진짜 다루는"
+        # 페이지를 generic 잡식 페이지보다 우대해 오매칭(it뉴스→press, 게임→쇼핑)을 줄임.
+        summary = (hit.get("summary") or "").lower()
+        if summary:
+            toks = [t for t in re.split(r"[\s/]+", kw_l) if len(t) >= 2]
+            matched = sum(1 for t in set(toks) if t in summary)
+            if matched:
+                extra += min(matched, 2) * _BOOSTS["summary_keyword"]
     return extra
 
 
@@ -368,7 +378,7 @@ async def navigate(req: QueryRequest) -> QueryResponse:
     ranked = []
     for h in raw_hits:
         s = float(h.get("score") or 0.0)
-        ranked.append({**h, "rerank_score": s + _boost(h, keyword, current_state_id, target_domain)})
+        ranked.append({**h, "rerank_score": s + _boost(h, keyword, current_state_id, target_domain, req.query)})
     ranked.sort(key=lambda x: x["rerank_score"], reverse=True)
 
     if target_domain:
@@ -383,12 +393,19 @@ async def navigate(req: QueryRequest) -> QueryResponse:
         raise HTTPException(status_code=404, detail="No matching element found")
 
     # ── 5) graph hops 미리 (top 1~2 후보 대상)
+    # 출발 노드를 resolve_start 로 해석 — 정확일치 실패 시 같은 URL 노드로 폴백.
+    # (콘텐츠 허브는 dom_hash 가 흔들려 정확일치가 자주 실패하므로 필수)
     graph_hops: list[dict] = []
-    if current_state_id and candidates:
+    start_sid = (
+        await graph.resolve_start(current_state_id, req.current_url)
+        if current_state_id
+        else None
+    )
+    if start_sid and candidates:
         for cand in candidates[:2]:
-            if cand["state_id"] == current_state_id:
+            if cand["state_id"] == start_sid:
                 continue
-            hops = await graph.shortest_path(current_state_id, cand["state_id"])
+            hops = await graph.shortest_path(start_sid, cand["state_id"])
             if hops:
                 graph_hops = hops
                 break

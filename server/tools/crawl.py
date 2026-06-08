@@ -187,6 +187,8 @@ _JS_EXTRACT = r"""
 
 # ── dom_hash / state_id (content.js computeDomHash 와 동일) ──────────────────────
 def _stable_signature(e: dict) -> str | None:
+    # 주의: 이 해시 로직은 extension/content.js, benchmark-extension/lib/dom_capture.js 의
+    # stableSignature 와 반드시 동일해야 state_id 가 호환됨. 바꾸려면 3파일 모두 동시 수정.
     text = (e.get("text") or "").strip()
     stable_text = 1 <= len(text) <= 20 and re.search(r"\d", text) is None
     if not e.get("id") and not e.get("aria_label") and not e.get("name") and not stable_text:
