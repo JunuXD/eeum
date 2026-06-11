@@ -54,7 +54,7 @@
   - `requires_auth`: URL path 가 `/mypage`/`/account`/`/cart`/`/orders` 등 패턴. 로그인 페이지 자체는 False
 - `/dom/state` 수집 경로에서 호출 → Qdrant payload + Neo4j State 노드 속성으로 저장. `/navigate` 요청은 State를 추가하지 않음
 
-## `safety.py` — 결정적 안전 게이트 (`/plan` 후처리)
+## `safety.py` — 결정적 안전 게이트 (`/plan`·`/navigate` 후처리)
 - `is_dangerous_target(el: DomElement) -> bool` — button/a 텍스트에 S1 키워드(발급/신청/결제/...) 포함
 - `is_password_input(el: DomElement) -> bool` — type=password 또는 비밀번호 관련 attr
 - `is_card_input(el: DomElement) -> bool` — 카드번호/CVC/유효기간 관련

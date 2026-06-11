@@ -56,6 +56,7 @@ from services import (
     official_site,
     page_summary,
     query_llm,
+    safety,
     session,
     site_rules,
     vector_store,
@@ -63,7 +64,15 @@ from services import (
 
 
 def _register_feedback(resp: QueryResponse, req: QueryRequest) -> QueryResponse:
-    """실행 결과 학습 루프 등록 — 클라이언트가 /navigate/feedback 으로 회신할 ID 발급."""
+    """응답 마무리 — safety 게이트 + 실행 피드백 루프 등록.
+
+    safety 는 /plan 과 동일한 결정적 게이트. 클라이언트가 클릭을 await_* 로
+    위임하긴 하지만, 서버 응답 자체가 위험 액션(결제/발급 click, 비밀번호 type)
+    을 포함하지 않도록 한 번 더 보장 (벤치 러너 등 자동 실행 클라이언트 방어).
+    """
+    resp.navigation_path = safety.apply(
+        resp.navigation_path, req.current_elements or []
+    )
     resp.navigation_id = feedback.register(
         session_id=resp.session_id,
         query=req.query,

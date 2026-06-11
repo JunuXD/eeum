@@ -45,7 +45,7 @@ private (`_` prefix) 함수와 한 모듈 내부에서만 쓰는 helper 는 SPEC
 
 - `/plan`, `/plan/strict` — LLM 풀 파이프라인 (site_rules + few-shot + safety)
 - `/baseline` — 단일 LLM 호출 (벤치 비교 대상)
-- `/navigate` — Qdrant URL 후보 + D2Snap target descriptor + 참고용 Neo4j shortestPath + LLM 결정자
+- `/navigate` — Qdrant URL 후보 (dense+sparse 하이브리드) + D2Snap target descriptor + 참고용 Neo4j shortestPath + LLM 결정자 + safety 후처리. `/navigate/feedback` 으로 실행 결과 회신 → few-shot 자가 개선
 - `/judge` — LLM-as-judge 채점 (judge_tokens 별도)
 - `/dom/state`, `/dom/transition` — State와 실행 가능한 전이를 분리 저장
 - 응답 공통: `processing_ms` (서버 처리 시간) + `tokens: {prompt, completion, embedding, total}`
