@@ -106,8 +106,8 @@
 - `upsert_state(state_id, url, is_login_page=False, requires_auth=False) -> None` — MERGE + auth 메타 SET
 - `add_transition(from_state_id, to_state_id, action_type, trigger_key, semantic_locator, xpath_fallback, trigger_text, action_value=None) -> bool` — semantic trigger별 edge 저장
 - `record_transition_result(from_state_id, to_state_id, trigger_key, located, action_succeeded, xpath_fallback=None) -> None` — 실행 통계와 최신 XPath 갱신
+- `shortest_path(from_state_id, to_state_id) -> list[dict]` — **가중 Dijkstra** (엣지 전체 로드 후 파이썬 탐색, 최대 20 hop). 비용 = 1.0 + 실패율 페널티(3.0×, +1 스무딩) + locator 없음 +0.25 + requires_auth 경유 +0.5 — 깨진 최단경로 대신 검증된 우회로 선택 가능. 다중 엣지는 (from,to) 별 비용 최소만 사용
 - `heal_edge_trigger(from_state_id, to_state_id, trigger_key, *, new_xpath, new_text, new_locator) -> None` — 보정 매칭된 edge trigger 의 xpath/text/locator 교체. trigger_key 는 identity 라 불변
-- `shortest_path(from_state_id, to_state_id) -> list[dict]` — 최대 hop 20. 최단 경로 최대 50개 중 semantic locator 보유·실행 성공률 품질 합이 높은 경로를 단일 Cypher로 선택
 
 ## `session.py` — Postgres 세션 (TTL 7d sliding)
 - `touch_or_create(session_id: str | None) -> tuple[session_id, expires_at_iso]` — `session_meta.expires_at` UPSERT. 만료/없으면 새 UUID 발급
