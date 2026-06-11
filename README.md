@@ -264,6 +264,7 @@ judge 토큰은 시스템 토큰과 섞이지 않도록 `judge_tokens`로 따로
 | POST | `/plan` | 현재 DOM 기반 작업 계획과 안전 게이트 |
 | POST | `/plan/strict` | 사용자 확인 중심 작업 계획 |
 | POST | `/navigate` | URL 단위 검색, 현재 DOM, 그래프 경로를 이용한 탐색 |
+| POST | `/navigate/feedback` | 실행 결과 회신 — 검증된 성공 사례를 few-shot 코퍼스로 적재 (👎 시 철회) |
 | POST | `/baseline` | RAG, 그래프, safety 없는 단일 LLM 비교 대상 |
 | POST | `/judge` | benchmark 결과 채점 |
 

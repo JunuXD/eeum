@@ -65,6 +65,19 @@
 - `format_block(examples: list[dict]) -> str` — system prompt 에 끼울 텍스트 블록
 - `reset_cache() -> None` — 핫리로드/테스트용
 
+## `navigate_few_shot.py` — `/navigate` 성공 사례 코퍼스 (자가 개선 RAG)
+- `retrieve(query: str, top_k=3) -> list[dict]` — 코사인 ≥ MIN_SCORE(0.45). 레코드: `{navigation_id, query, target_url, resolution, navigation_path}`
+- `format_block(examples: list[dict]) -> str` — query_llm 결정자 프롬프트용 블록
+- `add_example(record: dict) -> bool` — feedback.apply 가 검증 통과 건만 호출. (query, target_url) 중복 skip, 상한 500
+- `remove_example(navigation_id: str) -> bool` — 👎 피드백으로 철회
+- `reset_cache() -> None`
+- 저장 경로: `NAVIGATE_FEW_SHOT_PATH` (settings.navigate_few_shot_path). 비우면 services/ 옆 — compose 는 `/data/navigate_few_shot.jsonl` (api_data volume) 로 override 해 rebuild 에도 유지
+
+## `feedback.py` — `/navigate` 실행 피드백 → 코퍼스 적재 (in-memory pending, TTL 30분)
+- `register(*, session_id, query, resolution, target_url, nav_path) -> str` — `/navigate` 응답 직전 호출. navigation_id 발급
+- `apply(*, navigation_id, completed, final_url, abandoned, rating) -> dict` — `{known, outcome, example_stored}`. "completed AND 도착 URL 일치 (또는 👍) AND not abandoned" 통과 시 navigate_few_shot 적재, 👎 시 철회. 엣지 실행 통계는 `/dom/transition/result` 담당 — 여기는 코퍼스만
+- `reset_cache() -> None` — 테스트용
+
 ## `element_ranker.py` — query 기반 요소 ranking
 - `rank(query: str, elements: list[DomElement], top_k: int) -> list[DomElement]` — 임베딩 + cosine 으로 정렬 후 상위 top_k
 

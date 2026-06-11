@@ -51,6 +51,10 @@ services:
       NEO4J_USER: "${NEO4J_USER:-neo4j}"
       NEO4J_PASSWORD: "${NEO4J_PASSWORD:-password}"
       POSTGRES_DSN: "postgresql://${POSTGRES_USER:-eeum}:${POSTGRES_PASSWORD:-eeum}@postgres:5432/${POSTGRES_DB:-eeum}"
+      # few-shot 코퍼스를 volume 에 둬서 --build rebuild 에도 유지
+      NAVIGATE_FEW_SHOT_PATH: "/data/navigate_few_shot.jsonl"
+    volumes:
+      - api_data:/data
     depends_on:
       qdrant:
         condition: service_started
@@ -63,3 +67,4 @@ volumes:
   qdrant_data:
   neo4j_data:
   postgres_data:
+  api_data:

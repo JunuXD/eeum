@@ -32,6 +32,8 @@ import tldextract
 from models.schemas import (
     ClickAction,
     ClickTextAction,
+    NavFeedbackRequest,
+    NavFeedbackResponse,
     NavigateAction,
     NavigationStep,
     QueryRequest,
@@ -46,9 +48,11 @@ from services import (
     auth,
     conversations,
     embedding,
+    feedback,
     graph,
     intent,
     metrics,
+    navigate_few_shot,
     official_site,
     page_summary,
     query_llm,
@@ -56,6 +60,18 @@ from services import (
     site_rules,
     vector_store,
 )
+
+
+def _register_feedback(resp: QueryResponse, req: QueryRequest) -> QueryResponse:
+    """실행 결과 학습 루프 등록 — 클라이언트가 /navigate/feedback 으로 회신할 ID 발급."""
+    resp.navigation_id = feedback.register(
+        session_id=resp.session_id,
+        query=req.query,
+        resolution=resp.resolution,
+        target_url=resp.target_element.url,
+        nav_path=resp.navigation_path,
+    )
+    return resp
 
 
 # intent.extract 에 동봉할 직전 대화 턴 수 (user+assistant pair 2개 = 4 메시지).
@@ -791,7 +807,7 @@ async def navigate(req: QueryRequest) -> QueryResponse:
     # 부분 일치(score 1)는 hop 선택에만 쓰고 결정은 LLM 에 넘긴다 — 짧은 keyword 가
     # 무관한 trigger text 에 substring 매칭돼 잘못된 경로로 직행하는 것을 방지.
     if graph_intent_score >= 2 and graph_target_index is not None:
-        return _build_from_llm(
+        return _register_feedback(_build_from_llm(
             decision={
                 "target_index": graph_target_index,
                 "target_element_index": -1,
@@ -808,9 +824,11 @@ async def navigate(req: QueryRequest) -> QueryResponse:
             session_id=session_id,
             expires_at=expires_at,
             t0=t0,
-        )
+        ), req)
 
     # ── 6) LLM 결정자 호출
+    # 피드백 루프가 검증한 과거 성공 사례 — 동일 유형 질의의 결정 참고용
+    fs_examples = await navigate_few_shot.retrieve(req.query)
     try:
         decision = await query_llm.decide(
             query=req.query,
@@ -833,6 +851,9 @@ async def navigate(req: QueryRequest) -> QueryResponse:
             direct_url=direct_url,
             used_direct=used_direct,
             used_official=used_official,
+            few_shot_block=(
+                navigate_few_shot.format_block(fs_examples) if fs_examples else None
+            ),
         )
     except Exception as err:  # network/timeout/JSON decode
         _log.warning("query_llm call failed (%s) — fallback to deterministic", err)
@@ -841,7 +862,7 @@ async def navigate(req: QueryRequest) -> QueryResponse:
             decision_hops = await _hops_for_decision(
                 decision, candidates, current_state_id, graph_hops
             )
-            return _build_from_llm(
+            return _register_feedback(_build_from_llm(
                 decision=decision,
                 candidates=candidates,
                 graph_hops=decision_hops,
@@ -852,12 +873,12 @@ async def navigate(req: QueryRequest) -> QueryResponse:
                 session_id=session_id,
                 expires_at=expires_at,
                 t0=t0,
-            )
+            ), req)
         except (ValidationError, KeyError, ValueError, IndexError) as err:
             _log.warning("query_llm decision rejected (%s) — fallback to deterministic", err)
 
     # ── 7) Fallback: 결정적 로직
-    return _build_deterministic(
+    return _register_feedback(_build_deterministic(
         candidates=candidates,
         graph_hops=graph_hops,
         current_state_id=current_state_id,
@@ -872,6 +893,31 @@ async def navigate(req: QueryRequest) -> QueryResponse:
         session_id=session_id,
         expires_at=expires_at,
         t0=t0,
+    ), req)
+
+
+@router.post("/navigate/feedback", response_model=NavFeedbackResponse)
+async def navigate_feedback(req: NavFeedbackRequest) -> NavFeedbackResponse:
+    """실행 결과 회신 — 검증 통과 사례를 few-shot 코퍼스에 적재 (👎 시 철회).
+
+    엣지 실행 통계는 /dom/transition/result 가 담당 — 여기는 코퍼스 관리만.
+    """
+    metrics.start()
+    t0 = time.perf_counter()
+    session_id, expires_at = await session.touch_or_create(req.session_id)
+    result = feedback.apply(
+        navigation_id=req.navigation_id,
+        completed=req.completed,
+        final_url=req.final_url,
+        abandoned=req.abandoned,
+        rating=req.rating,
+    )
+    return NavFeedbackResponse(
+        session_id=session_id,
+        expires_at=expires_at,
+        **result,
+        processing_ms=int((time.perf_counter() - t0) * 1000),
+        tokens=TokenUsage(**metrics.snapshot()),
     )
 
 

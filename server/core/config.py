@@ -26,5 +26,10 @@ class Settings(BaseSettings):
 
     session_ttl_seconds: int = 60 * 60 * 24 * 7
 
+    # /navigate 피드백 루프가 적재하는 성공 사례 코퍼스 경로.
+    # 빈 값이면 services/ 옆 (컨테이너 내부 — rebuild 시 소실). 운영에선
+    # NAVIGATE_FEW_SHOT_PATH 를 volume 경로로 줘서 영속화.
+    navigate_few_shot_path: str = ""
+
 
 settings = Settings()

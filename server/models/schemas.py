@@ -248,6 +248,28 @@ class QueryResponse(BaseModel):
         "needs_clarification",
         "page_explain",
     ] = "same_page"
+    # 실행 피드백 루프 추적 ID — 클라이언트가 /navigate/feedback 회신에 사용
+    navigation_id: str | None = None
+    processing_ms: int = 0
+    tokens: TokenUsage = Field(default_factory=TokenUsage)
+
+
+class NavFeedbackRequest(BaseModel):
+    navigation_id: str
+    session_id: str | None = None
+    # 실행이 에러/중단 없이 끝났는지. 👍/👎 단독 피드백이면 None
+    completed: bool | None = None
+    final_url: str | None = None
+    abandoned: bool = False
+    rating: Literal["up", "down"] | None = None
+
+
+class NavFeedbackResponse(BaseModel):
+    session_id: str
+    expires_at: str
+    known: bool
+    outcome: Literal["success", "partial", "fail", "unknown"]
+    example_stored: bool
     processing_ms: int = 0
     tokens: TokenUsage = Field(default_factory=TokenUsage)
 

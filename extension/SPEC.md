@@ -47,8 +47,13 @@ MV3 sidePanel. 일상 사용자가 자연어 요청을 입력하면 액션 실�
 - `_hostnameOf(url)` — URL → hostname
 - `looksLikeCrossSiteIntent(query, currentUrl)` — query 에 site_rules 키워드/별칭 등장 + 현재 페이지 호스트 다름
 
+### /navigate 실행 피드백 (few-shot 자가 개선)
+- `navFeedbackCtx` — callPlan 이 /navigate 응답의 `navigation_id` 보관
+- `postNavigateFeedback({completed, abandoned, rating}, tabId)` — 완료/중단 시 도착 URL 과 함께 POST /navigate/feedback. 실패해도 본 흐름 영향 없음
+- AUTOMATION_COMPLETE payload 에 `navigation_id` 동봉 → 사이드바가 완료 버블에 👍/👎 버튼 표시
+
 ### 메시지 수신
-- `chrome.runtime.onConnect` → 사이드패널 port. `USER_MESSAGE` 처리
+- `chrome.runtime.onConnect` → 사이드패널 port. `USER_MESSAGE` / `RATE_NAVIGATION` (👍/👎 → POST /navigate/feedback rating) 처리
 - (STATE_CHANGED 핸들러는 제거됨 — 관리자 익스텐션으로 이전)
 
 ## `content.js` — 모든 페이지에 주입
