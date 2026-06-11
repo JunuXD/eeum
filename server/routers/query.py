@@ -32,6 +32,8 @@ import tldextract
 from models.schemas import (
     ClickAction,
     ClickTextAction,
+    NavFeedbackRequest,
+    NavFeedbackResponse,
     NavigateAction,
     NavigationStep,
     QueryRequest,
@@ -46,16 +48,39 @@ from services import (
     auth,
     conversations,
     embedding,
+    feedback,
     graph,
     intent,
     metrics,
+    navigate_few_shot,
     official_site,
     page_summary,
     query_llm,
+    safety,
     session,
     site_rules,
     vector_store,
 )
+
+
+def _register_feedback(resp: QueryResponse, req: QueryRequest) -> QueryResponse:
+    """응답 마무리 — safety 게이트 + 실행 피드백 루프 등록.
+
+    safety 는 /plan 과 동일한 결정적 게이트. 클라이언트가 클릭을 await_* 로
+    위임하긴 하지만, 서버 응답 자체가 위험 액션(결제/발급 click, 비밀번호 type)
+    을 포함하지 않도록 한 번 더 보장 (벤치 러너 등 자동 실행 클라이언트 방어).
+    """
+    resp.navigation_path = safety.apply(
+        resp.navigation_path, req.current_elements or []
+    )
+    resp.navigation_id = feedback.register(
+        session_id=resp.session_id,
+        query=req.query,
+        resolution=resp.resolution,
+        target_url=resp.target_element.url,
+        nav_path=resp.navigation_path,
+    )
+    return resp
 
 
 # intent.extract 에 동봉할 직전 대화 턴 수 (user+assistant pair 2개 = 4 메시지).
@@ -73,6 +98,9 @@ _SELECT_TAGS = {"select"}
 _WEAK_HIT_THRESHOLD = 0.55
 _TOP_K_LLM = 5  # LLM 에 보여줄 후보 수
 _ELEMENT_RERANK_WEIGHT = 0.35
+# 하이브리드 sparse 점수 (질의별 max 정규화 0~1) 가중 — 정확 토큰 일치로
+# 요약이 거의 같은 형제 문서(정부24 지적도/토지대장 등)를 가른다
+_SPARSE_RERANK_WEIGHT = 0.20
 _TLD_EXTRACT = tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None)
 
 # page-explain 트리거 — query 가 "이 페이지/현재 페이지/여기/이게" 류의 지시 대명사 AND
@@ -674,13 +702,21 @@ async def navigate(req: QueryRequest) -> QueryResponse:
         else (_registered_domain(f"http://{site_hint}") if site_hint else "")
     )
 
-    # ── 3) 임베딩 검색 (page 단위)
+    # ── 3) 임베딩 검색 (page 단위, dense + sparse 하이브리드)
     query_vector = await embedding.embed_one(keyword)
-    raw_hits = await vector_store.search(query_vector, top_k=30)
+    raw_hits = await vector_store.search(query_vector, top_k=30, query_text=keyword)
     best_score = float(raw_hits[0].get("score") or 0.0) if raw_hits else 0.0
 
-    # 검색 약함 + hint 없음 → Wikidata 보강
-    if not site_hint and not direct_url and best_score < _WEAK_HIT_THRESHOLD:
+    # 검색 약함 + hint 없음 → Wikidata 보강.
+    # 단, sparse 정확 토큰 매칭이 강하면 (인덱스에 그 주제 페이지가 실재) dense 가
+    # 약해도 Wikidata 를 안 탄다 — 짧은 고유어 질의(지적도 등)는 dense 가 원래 낮음.
+    strong_sparse = any(
+        float(h.get("sparse_norm") or 0.0) >= 0.7 for h in raw_hits[:10]
+    )
+    if (
+        not site_hint and not direct_url
+        and best_score < _WEAK_HIT_THRESHOLD and not strong_sparse
+    ):
         url = await official_site.lookup(req.query)
         if url:
             direct_url = url
@@ -706,13 +742,17 @@ async def navigate(req: QueryRequest) -> QueryResponse:
             "rerank_score": (
                 s
                 + _ELEMENT_RERANK_WEIGHT * element_score
+                + _SPARSE_RERANK_WEIGHT * float(h.get("sparse_norm") or 0.0)
                 + _boost(h, keyword, current_state_id, target_domain)
             ),
         })
     ranked.sort(key=lambda x: x["rerank_score"], reverse=True)
 
     weak_unscoped_search = (
-        best_score < _WEAK_HIT_THRESHOLD and not site_hint and not direct_url
+        best_score < _WEAK_HIT_THRESHOLD
+        and not site_hint
+        and not direct_url
+        and not strong_sparse
     )
     ranked = _relevant_ranked_candidates(
         ranked,
@@ -776,7 +816,7 @@ async def navigate(req: QueryRequest) -> QueryResponse:
     # 부분 일치(score 1)는 hop 선택에만 쓰고 결정은 LLM 에 넘긴다 — 짧은 keyword 가
     # 무관한 trigger text 에 substring 매칭돼 잘못된 경로로 직행하는 것을 방지.
     if graph_intent_score >= 2 and graph_target_index is not None:
-        return _build_from_llm(
+        return _register_feedback(_build_from_llm(
             decision={
                 "target_index": graph_target_index,
                 "target_element_index": -1,
@@ -793,9 +833,11 @@ async def navigate(req: QueryRequest) -> QueryResponse:
             session_id=session_id,
             expires_at=expires_at,
             t0=t0,
-        )
+        ), req)
 
     # ── 6) LLM 결정자 호출
+    # 피드백 루프가 검증한 과거 성공 사례 — 동일 유형 질의의 결정 참고용
+    fs_examples = await navigate_few_shot.retrieve(req.query)
     try:
         decision = await query_llm.decide(
             query=req.query,
@@ -818,6 +860,9 @@ async def navigate(req: QueryRequest) -> QueryResponse:
             direct_url=direct_url,
             used_direct=used_direct,
             used_official=used_official,
+            few_shot_block=(
+                navigate_few_shot.format_block(fs_examples) if fs_examples else None
+            ),
         )
     except Exception as err:  # network/timeout/JSON decode
         _log.warning("query_llm call failed (%s) — fallback to deterministic", err)
@@ -826,7 +871,7 @@ async def navigate(req: QueryRequest) -> QueryResponse:
             decision_hops = await _hops_for_decision(
                 decision, candidates, current_state_id, graph_hops
             )
-            return _build_from_llm(
+            return _register_feedback(_build_from_llm(
                 decision=decision,
                 candidates=candidates,
                 graph_hops=decision_hops,
@@ -837,12 +882,12 @@ async def navigate(req: QueryRequest) -> QueryResponse:
                 session_id=session_id,
                 expires_at=expires_at,
                 t0=t0,
-            )
+            ), req)
         except (ValidationError, KeyError, ValueError, IndexError) as err:
             _log.warning("query_llm decision rejected (%s) — fallback to deterministic", err)
 
     # ── 7) Fallback: 결정적 로직
-    return _build_deterministic(
+    return _register_feedback(_build_deterministic(
         candidates=candidates,
         graph_hops=graph_hops,
         current_state_id=current_state_id,
@@ -857,6 +902,31 @@ async def navigate(req: QueryRequest) -> QueryResponse:
         session_id=session_id,
         expires_at=expires_at,
         t0=t0,
+    ), req)
+
+
+@router.post("/navigate/feedback", response_model=NavFeedbackResponse)
+async def navigate_feedback(req: NavFeedbackRequest) -> NavFeedbackResponse:
+    """실행 결과 회신 — 검증 통과 사례를 few-shot 코퍼스에 적재 (👎 시 철회).
+
+    엣지 실행 통계는 /dom/transition/result 가 담당 — 여기는 코퍼스 관리만.
+    """
+    metrics.start()
+    t0 = time.perf_counter()
+    session_id, expires_at = await session.touch_or_create(req.session_id)
+    result = feedback.apply(
+        navigation_id=req.navigation_id,
+        completed=req.completed,
+        final_url=req.final_url,
+        abandoned=req.abandoned,
+        rating=req.rating,
+    )
+    return NavFeedbackResponse(
+        session_id=session_id,
+        expires_at=expires_at,
+        **result,
+        processing_ms=int((time.perf_counter() - t0) * 1000),
+        tokens=TokenUsage(**metrics.snapshot()),
     )
 
 

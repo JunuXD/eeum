@@ -31,7 +31,9 @@
   - **intent.extract 에 직전 2턴 대화 동봉**: `conversations.get_recent_messages(session_id, 5)` → user/assistant 만 필터 + 현재 query 와 동일한 trailing user 제거 → 최대 4 메시지 (2턴). intent API에는 현재 URL + 이전 대화 + 현재 요청을 라벨이 붙은 단일 user 컨텍스트로 전달하고 `operation`까지 추출. 직전 봇 clarifying_question 에 대한 사용자 답이면 합쳐서 의도 명확화 (예: 직전 "주문 내역" + 봇 "어느 쇼핑몰?" + 현재 "쿠팡" → 검색 거치지 않고 ambiguous=false 로 흐름 진행). 합쳐도 모호하면 다시 needs_clarification
   - **intent.extract 에 현재 페이지 URL 도 같이 전달**: 사용자가 사이트를 명시 안 해도 현재 도메인으로 site_hint 추론 가능 (예: coupang.com 에 있을 때 "주문 내역" → site_hint="coupang.com" 자동 채움). 검색엔진 결과 페이지는 채택 안 함
   - **query 가 page-explain 패턴 (`_is_page_explain`)** 이면 intent.extract / 검색 / LLM 결정자 전부 건너뛰고 `page_summary.describe(current_url, current_elements)` 1회 호출 → `resolution="page_explain"`, `navigation_path=[]`, `notice=설명` 으로 즉시 반환. 지시 대명사 + 설명 동사가 모두 있고 탐색/실행 동사가 없을 때만 발동
+- `POST /navigate/feedback` → `NavFeedbackResponse` — 실행 결과 회신 (few-shot 자가 개선 루프). 요청: `{navigation_id, completed?, final_url?, abandoned, rating?}`. "completed AND 도착 URL 일치 (또는 👍)" 통과 사례만 navigate_few_shot 코퍼스 적재, 👎 시 철회. 응답: `{known, outcome, example_stored}`. 모든 `/navigate` 정상 응답에 `navigation_id` 동봉 (needs_clarification/page_explain 제외)
 - 핵심 함수:
+  - `_register_feedback(resp, req)` — 최종 응답 3경로 (graph 단락/LLM/폴백) 에서 feedback.register 로 navigation_id 발급
   - `_build_from_llm(decision, candidates, ...)` — LLM JSON(target 인덱스만) → QueryResponse. resolution/navigation_path는 서버 사실에서 도출
   - `_build_deterministic(...)` — LLM 호출 실패 시 폴백. 룰 기반 target 선택 + nav path + auth notice
   - `_parse_action(raw) -> NavigationStep | None` — 액션 dict → typed Pydantic (환각 방지)

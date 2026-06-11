@@ -1,3 +1,4 @@
+import heapq
 import json
 
 from neo4j import AsyncGraphDatabase, AsyncDriver
@@ -175,52 +176,115 @@ async def heal_edge_trigger(
         )
 
 
+# 가중 경로 비용. hop 기본 1.0 에:
+#   - 실패율 페널티: (attempt - action_success)/(attempt+1) — +1 스무딩으로 표본
+#     적을 때 과잉 페널티 방지, 성공이 쌓이면 자연 감쇠. 깨진 1-hop 보다 검증된
+#     2-hop 이 선호되도록 계수 3.0 (1회 실패 시 +1.5 > hop 1개 추가 비용)
+#   - locator 페널티: semantic locator 없는 엣지(xpath 단독)는 깨지기 쉬움
+#   - 로그인 페널티: requires_auth 페이지 경유는 반 hop 추가 비용
+_FAIL_PENALTY = 3.0
+_NO_LOCATOR_PENALTY = 0.25
+_AUTH_PENALTY = 0.5
+_MAX_HOPS = 20
+
+
+def _edge_cost(rel: dict, requires_auth: bool) -> float:
+    attempt = rel.get("attempt_count") or 0
+    success = rel.get("action_success_count") or 0
+    fail = max(attempt - success, 0)
+    cost = 1.0 + _FAIL_PENALTY * (fail / (attempt + 1))
+    if not rel.get("semantic_locator_json"):
+        cost += _NO_LOCATOR_PENALTY
+    if requires_auth:
+        cost += _AUTH_PENALTY
+    return cost
+
+
 async def shortest_path(from_state_id: str, to_state_id: str) -> list[dict]:
-    """Return the highest-quality path among all shortest paths."""
+    """비용 최소 경로 (가중 Dijkstra). 실행 실패 이력·locator 품질·auth 를 비용에 반영.
+
+    allShortestPaths 는 최단 hop 안에서만 품질을 비교해 "짧지만 깨진 경로" 를
+    벗어날 수 없다 — 전역 비용 탐색은 검증된 우회로(한 hop 더)를 선택할 수 있다.
+    엣지 전체를 읽어 파이썬에서 탐색 — 그래프가 크롤 단위(수백~수천 엣지)라 충분히
+    빠름. 같은 (from,to) 의 다중 엣지(trigger_key)는 비용 최소인 것만 사용.
+    """
     if from_state_id == to_state_id:
         return []
     async with _drv().session() as session:
         result = await session.run(
-            "MATCH p = allShortestPaths((a:State {state_id: $from_id})"
-            "-[:NAVIGATES_TO*..20]->(b:State {state_id: $to_id})) "
-            "WITH p LIMIT 50 "
-            "WITH p, reduce(quality = 0.0, r IN relationships(p) | quality + "
-            "  CASE WHEN r.semantic_locator_json IS NULL THEN 0.0 ELSE 1.0 END + "
-            "  CASE WHEN coalesce(r.attempt_count, 0) = 0 THEN 0.0 "
-            "       ELSE toFloat(coalesce(r.action_success_count, 0)) / r.attempt_count END"
-            ") AS quality "
-            "ORDER BY quality DESC LIMIT 1 "
-            "RETURN [i IN range(0, size(relationships(p)) - 1) | {"
-            "  rel: properties(relationships(p)[i]), "
-            "  from_state_id: nodes(p)[i].state_id, to_state_id: nodes(p)[i + 1].state_id, "
-            "  from_url: nodes(p)[i].url, to_url: nodes(p)[i + 1].url"
-            "}] AS steps",
-            from_id=from_state_id,
-            to_id=to_state_id,
+            "MATCH (a:State)-[r:NAVIGATES_TO]->(b:State) "
+            "RETURN a.state_id AS from_id, a.url AS from_url, "
+            "       b.state_id AS to_id, b.url AS to_url, "
+            "       coalesce(b.requires_auth, false) AS requires_auth, "
+            "       properties(r) AS rel"
         )
-        record = await result.single()
-        if not record:
-            return []
-        steps = []
-        for raw in record["steps"]:
-            rel = dict(raw["rel"])
-            steps.append(
-                {
-                    "trigger_xpath": rel.get("trigger_xpath"),
-                    "trigger_text": rel.get("trigger_text"),
-                    "trigger_key": rel.get("trigger_key"),
-                    "action_type": rel.get("action_type") or "click",
-                    "semantic_locator": (
-                        json.loads(rel["semantic_locator_json"])
-                        if rel.get("semantic_locator_json") else None
-                    ),
-                    "action_value": rel.get("action_value"),
-                    "action_success_count": rel.get("action_success_count") or 0,
-                    "attempt_count": rel.get("attempt_count") or 0,
-                    "from_url": raw["from_url"],
-                    "to_url": raw["to_url"],
-                    "from_state_id": raw["from_state_id"],
-                    "to_state_id": raw["to_state_id"],
-                }
-            )
-        return steps
+        adj: dict[str, dict[str, dict]] = {}
+        async for rec in result:
+            rel = dict(rec["rel"])
+            cost = _edge_cost(rel, rec["requires_auth"])
+            edge = {
+                "from_id": rec["from_id"],
+                "from_url": rec["from_url"],
+                "to_id": rec["to_id"],
+                "to_url": rec["to_url"],
+                "rel": rel,
+                "cost": cost,
+            }
+            bucket = adj.setdefault(rec["from_id"], {})
+            prev = bucket.get(rec["to_id"])
+            if prev is None or cost < prev["cost"]:
+                bucket[rec["to_id"]] = edge
+
+    # (cost, hops, node) — cost 동률이면 hop 수 적은 쪽
+    dist: dict[str, tuple[float, int]] = {from_state_id: (0.0, 0)}
+    prev_edge: dict[str, dict] = {}
+    pq: list[tuple[float, int, str]] = [(0.0, 0, from_state_id)]
+    while pq:
+        cost, hops, node = heapq.heappop(pq)
+        if (cost, hops) > dist.get(node, (float("inf"), 0)):
+            continue
+        if node == to_state_id:
+            break
+        if hops >= _MAX_HOPS:
+            continue
+        for edge in adj.get(node, {}).values():
+            nxt = edge["to_id"]
+            ncost = cost + edge["cost"]
+            if (ncost, hops + 1) < dist.get(nxt, (float("inf"), 0)):
+                dist[nxt] = (ncost, hops + 1)
+                prev_edge[nxt] = edge
+                heapq.heappush(pq, (ncost, hops + 1, nxt))
+
+    if to_state_id not in prev_edge:
+        return []
+    edges: list[dict] = []
+    node = to_state_id
+    while node != from_state_id:
+        edge = prev_edge[node]
+        edges.append(edge)
+        node = edge["from_id"]
+    edges.reverse()
+
+    steps = []
+    for edge in edges:
+        rel = edge["rel"]
+        steps.append(
+            {
+                "trigger_xpath": rel.get("trigger_xpath"),
+                "trigger_text": rel.get("trigger_text"),
+                "trigger_key": rel.get("trigger_key"),
+                "action_type": rel.get("action_type") or "click",
+                "semantic_locator": (
+                    json.loads(rel["semantic_locator_json"])
+                    if rel.get("semantic_locator_json") else None
+                ),
+                "action_value": rel.get("action_value"),
+                "action_success_count": rel.get("action_success_count") or 0,
+                "attempt_count": rel.get("attempt_count") or 0,
+                "from_url": edge["from_url"],
+                "to_url": edge["to_url"],
+                "from_state_id": edge["from_id"],
+                "to_state_id": edge["to_id"],
+            }
+        )
+    return steps

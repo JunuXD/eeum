@@ -308,6 +308,7 @@ function looksLikeCrossSiteIntent(query, currentUrl) {
 async function callPlan(query, snapshot) {
   const sess = await getSession();
   const endpoint = await getPlanningEndpoint();
+  navFeedbackCtx = null;
 
   if (endpoint === "/navigate") {
     // NavigateResponse → 통일된 plan 형식으로 어댑트.
@@ -321,6 +322,10 @@ async function callPlan(query, snapshot) {
     });
     await saveSession(data.session_id, data.expires_at);
     const target = data.target_element;
+    // 실행 결과 회신용 추적 ID — 서버 few-shot 자가 개선 루프의 입력
+    navFeedbackCtx = data.navigation_id
+      ? { navigation_id: data.navigation_id }
+      : null;
 
     // 의도가 모호 — 사용자에게 다시 묻고 흐름 종료.
     if (data.resolution === "needs_clarification") {
@@ -572,7 +577,11 @@ async function handleRestrictedPage(tabId, query, port) {
 
   const remaining = actions.slice(1);
   if (remaining.length === 0) {
-    await notifySidebar(port, { type: "AUTOMATION_COMPLETE" });
+    await postNavigateFeedback({ completed: true }, tabId);
+    await notifySidebar(port, {
+      type: "AUTOMATION_COMPLETE",
+      payload: { navigation_id: navFeedbackCtx?.navigation_id ?? null },
+    });
     return;
   }
 
@@ -580,6 +589,32 @@ async function handleRestrictedPage(tabId, query, port) {
   await ensureContentScript(tabId);
   await new Promise((r) => setTimeout(r, 800));
   await runActions(remaining, tabId, port, { query });
+}
+
+// ── /navigate 실행 피드백 (few-shot 자가 개선 루프) ─────────
+// 완료 시 도착 URL 을 서버로 회신 → "전 단계 완료 AND 도착 일치 (또는 👍)"
+// 를 통과한 사례만 코퍼스 적재. 실패해도 본 흐름에는 영향 없음.
+let navFeedbackCtx = null;
+
+async function postNavigateFeedback({ completed, abandoned = false, rating = null }, tabId) {
+  const navigationId = navFeedbackCtx?.navigation_id;
+  if (!navigationId) return;
+  try {
+    const sess = await getSession();
+    const tab = tabId ? await chrome.tabs.get(tabId).catch(() => null) : null;
+    const finalUrl =
+      tab?.url && !RESTRICTED_URL_RE.test(tab.url) ? tab.url : null;
+    await postJSON("/navigate/feedback", {
+      navigation_id: navigationId,
+      session_id: sess.session_id,
+      completed,
+      final_url: finalUrl,
+      abandoned,
+      rating,
+    });
+  } catch (err) {
+    console.warn("[eeum] navigate feedback failed:", err);
+  }
 }
 
 // ── 액션 실행 파이프라인 ───────────────────────────────────
@@ -762,6 +797,8 @@ async function runActions(actions, tabId, port, opts = {}) {
           type: "ASSISTANT_MESSAGE",
           payload: { text },
         });
+        // 사용자 선택에 의한 중단 — 경로 고장이 아니므로 abandoned 로만 기록
+        await postNavigateFeedback({ completed: false, abandoned: true }, tabId);
         await notifySidebar(port, { type: "AUTOMATION_COMPLETE" });
         runtime.running = false;
         return;
@@ -834,7 +871,15 @@ async function runActions(actions, tabId, port, opts = {}) {
     }
   }
 
-  await notifySidebar(port, { type: "AUTOMATION_COMPLETE" });
+  const aborted = !runtime.running; // 사용자 STOP 으로 끊긴 경우
+  await postNavigateFeedback({ completed: !aborted, abandoned: aborted }, tabId);
+  // navigation_id 가 있으면 사이드바가 완료 버블에 👍/👎 평가 버튼을 띄운다
+  await notifySidebar(port, {
+    type: "AUTOMATION_COMPLETE",
+    payload: {
+      navigation_id: !aborted ? navFeedbackCtx?.navigation_id ?? null : null,
+    },
+  });
   runtime.running = false;
 }
 
@@ -894,6 +939,18 @@ chrome.runtime.onConnect.addListener((port) => {
           type: "ACTION_ERROR",
           payload: { stepIndex: -1, error: userFacingError(err.message || err) },
         });
+      }
+    } else if (msg.type === "RATE_NAVIGATION") {
+      // 완료 버블의 👍/👎 — 코퍼스 적재 확정/철회의 골드 라벨
+      try {
+        const sess = await getSession();
+        await postJSON("/navigate/feedback", {
+          navigation_id: msg.payload.navigation_id,
+          session_id: sess.session_id,
+          rating: msg.payload.rating,
+        });
+      } catch (err) {
+        console.warn("[eeum] rating feedback failed:", err);
       }
     } else if (msg.type === "STOP_AUTOMATION") {
       runtime.running = false;

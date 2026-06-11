@@ -54,7 +54,7 @@
   - `requires_auth`: URL path 가 `/mypage`/`/account`/`/cart`/`/orders` 등 패턴. 로그인 페이지 자체는 False
 - `/dom/state` 수집 경로에서 호출 → Qdrant payload + Neo4j State 노드 속성으로 저장. `/navigate` 요청은 State를 추가하지 않음
 
-## `safety.py` — 결정적 안전 게이트 (`/plan` 후처리)
+## `safety.py` — 결정적 안전 게이트 (`/plan`·`/navigate` 후처리)
 - `is_dangerous_target(el: DomElement) -> bool` — button/a 텍스트에 S1 키워드(발급/신청/결제/...) 포함
 - `is_password_input(el: DomElement) -> bool` — type=password 또는 비밀번호 관련 attr
 - `is_card_input(el: DomElement) -> bool` — 카드번호/CVC/유효기간 관련
@@ -64,6 +64,19 @@
 - `retrieve(query: str, url: str, top_k=3) -> list[dict]` — 사례 검색. 코사인 ≥ MIN_SCORE(0.35) 만
 - `format_block(examples: list[dict]) -> str` — system prompt 에 끼울 텍스트 블록
 - `reset_cache() -> None` — 핫리로드/테스트용
+
+## `navigate_few_shot.py` — `/navigate` 성공 사례 코퍼스 (자가 개선 RAG)
+- `retrieve(query: str, top_k=3) -> list[dict]` — 코사인 ≥ MIN_SCORE(0.45). 레코드: `{navigation_id, query, target_url, resolution, navigation_path}`
+- `format_block(examples: list[dict]) -> str` — query_llm 결정자 프롬프트용 블록
+- `add_example(record: dict) -> bool` — feedback.apply 가 검증 통과 건만 호출. (query, target_url) 중복 skip, 상한 500
+- `remove_example(navigation_id: str) -> bool` — 👎 피드백으로 철회
+- `reset_cache() -> None`
+- 저장 경로: `NAVIGATE_FEW_SHOT_PATH` (settings.navigate_few_shot_path). 비우면 services/ 옆 — compose 는 `/data/navigate_few_shot.jsonl` (api_data volume) 로 override 해 rebuild 에도 유지
+
+## `feedback.py` — `/navigate` 실행 피드백 → 코퍼스 적재 (in-memory pending, TTL 30분)
+- `register(*, session_id, query, resolution, target_url, nav_path) -> str` — `/navigate` 응답 직전 호출. navigation_id 발급
+- `apply(*, navigation_id, completed, final_url, abandoned, rating) -> dict` — `{known, outcome, example_stored}`. "completed AND 도착 URL 일치 (또는 👍) AND not abandoned" 통과 시 navigate_few_shot 적재, 👎 시 철회. 엣지 실행 통계는 `/dom/transition/result` 담당 — 여기는 코퍼스만
+- `reset_cache() -> None` — 테스트용
 
 ## `element_ranker.py` — query 기반 요소 ranking
 - `rank(query: str, elements: list[DomElement], top_k: int) -> list[DomElement]` — 임베딩 + cosine 으로 정렬 후 상위 top_k
@@ -78,11 +91,12 @@
 - `lookup(query: str) -> str | None` — query 핵심어 → Wikidata SEARCH → P856(official website) 추출. cross-site 의도 + 인덱스 cold 일 때만 호출
 - `reset_cache() -> None`
 
-## `vector_store.py` — Qdrant (page 단위)
-- `ensure_collection() -> None` — startup. 컬렉션 없으면 생성 (cosine, dim 1536, payload index `state_id`)
+## `vector_store.py` — Qdrant (page 단위, dense+sparse 하이브리드)
+- `ensure_collection() -> None` — startup. 컬렉션 없으면 생성 (cosine dim 1536 + named sparse "sparse" IDF modifier, payload index `state_id`). 기존 컬렉션에 sparse 없으면 경고만 (dense 단독 강등 — 재크롤 시 자동 해소)
+- `sparse_vector(text: str, url: str = "") -> SparseVector | None` — 요약/질의 텍스트(+URL 토큰) → sparse. crc32 토큰 인덱스, presence 가중(max), 한국어 문자 bigram 0.4, URL 토큰 0.7
 - `upsert_state(state_id, url, summary, vector, element_names=None, target_elements=None, page_identity=None, is_login_page=False, requires_auth=False, rerank_vector=None) -> int` — **1 URL state = 1 point**. payload에 identity-first summary, page_identity, element_names, D2Snap target_elements, auth 메타, 사전계산 rerank_vector 저장
 - `heal_target_element(state_id, *, old_xpath, new_xpath, new_text, new_locator) -> bool` — 클라이언트 resolver 의 보정 매칭(heal) 결과 반영. old_xpath (없으면 locator role+accessible_name) 로 기존 항목을 찾아 xpath/text/semantic_locator 교체. 못 찾으면 추가하지 않고 False
-- `search(query_vector: list[float], top_k=5) -> list[dict]` — Qdrant score와 URL state payload 리스트
+- `search(query_vector: list[float], top_k=5, query_text=None) -> list[dict]` — 하이브리드 검색. dense cosine 이 `score`, sparse 는 질의별 max 정규화한 `sparse_norm`(0~1) 별도 필드 (caller rerank 가 가중 합산). sparse 전용 hit 는 score=0 으로 덧붙음. query_text 없거나 sparse 실패 시 dense 단독
 
 ## `graph.py` — Neo4j
 - `ensure_constraints() -> None` — startup. `State.state_id` UNIQUE
@@ -92,8 +106,8 @@
 - `upsert_state(state_id, url, is_login_page=False, requires_auth=False) -> None` — MERGE + auth 메타 SET
 - `add_transition(from_state_id, to_state_id, action_type, trigger_key, semantic_locator, xpath_fallback, trigger_text, action_value=None) -> bool` — semantic trigger별 edge 저장
 - `record_transition_result(from_state_id, to_state_id, trigger_key, located, action_succeeded, xpath_fallback=None) -> None` — 실행 통계와 최신 XPath 갱신
+- `shortest_path(from_state_id, to_state_id) -> list[dict]` — **가중 Dijkstra** (엣지 전체 로드 후 파이썬 탐색, 최대 20 hop). 비용 = 1.0 + 실패율 페널티(3.0×, +1 스무딩) + locator 없음 +0.25 + requires_auth 경유 +0.5 — 깨진 최단경로 대신 검증된 우회로 선택 가능. 다중 엣지는 (from,to) 별 비용 최소만 사용
 - `heal_edge_trigger(from_state_id, to_state_id, trigger_key, *, new_xpath, new_text, new_locator) -> None` — 보정 매칭된 edge trigger 의 xpath/text/locator 교체. trigger_key 는 identity 라 불변
-- `shortest_path(from_state_id, to_state_id) -> list[dict]` — 최대 hop 20. 최단 경로 최대 50개 중 semantic locator 보유·실행 성공률 품질 합이 높은 경로를 단일 Cypher로 선택
 
 ## `session.py` — Postgres 세션 (TTL 7d sliding)
 - `touch_or_create(session_id: str | None) -> tuple[session_id, expires_at_iso]` — `session_meta.expires_at` UPSERT. 만료/없으면 새 UUID 발급

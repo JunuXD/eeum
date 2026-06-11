@@ -156,6 +156,7 @@ async def decide(
     direct_url: str | None,
     used_direct: bool,
     used_official: bool,
+    few_shot_block: str | None = None,
 ) -> dict[str, Any]:
     """LLM 한테 final decision 위임. 실패 시 caller 가 결정적 fallback 으로 가도록 예외 raise."""
 
@@ -164,6 +165,7 @@ async def decide(
         if candidates
         else "(후보 없음)"
     )
+    fs_block = f"\n\n{few_shot_block}" if few_shot_block else ""
     ctx = (
         f"사용자 요청: {query}\n"
         f"의도 핵심 keyword: {keyword}\n"
@@ -180,6 +182,7 @@ async def decide(
         f"graph hops (top 후보로 가는 참고 경로):\n{_hops_block(graph_hops)}\n\n"
         f"현재 페이지 인터랙션 요소 (find_link 용, 의도 관련도순 선별):\n"
         f"{_current_elements_block(current_elements)}"
+        f"{fs_block}"
     )
 
     response = await _openai().chat.completions.create(
