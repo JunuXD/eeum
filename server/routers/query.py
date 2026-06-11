@@ -73,6 +73,9 @@ _SELECT_TAGS = {"select"}
 _WEAK_HIT_THRESHOLD = 0.55
 _TOP_K_LLM = 5  # LLM 에 보여줄 후보 수
 _ELEMENT_RERANK_WEIGHT = 0.35
+# 하이브리드 sparse 점수 (질의별 max 정규화 0~1) 가중 — 정확 토큰 일치로
+# 요약이 거의 같은 형제 문서(정부24 지적도/토지대장 등)를 가른다
+_SPARSE_RERANK_WEIGHT = 0.20
 _TLD_EXTRACT = tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None)
 
 # page-explain 트리거 — query 가 "이 페이지/현재 페이지/여기/이게" 류의 지시 대명사 AND
@@ -674,13 +677,21 @@ async def navigate(req: QueryRequest) -> QueryResponse:
         else (_registered_domain(f"http://{site_hint}") if site_hint else "")
     )
 
-    # ── 3) 임베딩 검색 (page 단위)
+    # ── 3) 임베딩 검색 (page 단위, dense + sparse 하이브리드)
     query_vector = await embedding.embed_one(keyword)
-    raw_hits = await vector_store.search(query_vector, top_k=30)
+    raw_hits = await vector_store.search(query_vector, top_k=30, query_text=keyword)
     best_score = float(raw_hits[0].get("score") or 0.0) if raw_hits else 0.0
 
-    # 검색 약함 + hint 없음 → Wikidata 보강
-    if not site_hint and not direct_url and best_score < _WEAK_HIT_THRESHOLD:
+    # 검색 약함 + hint 없음 → Wikidata 보강.
+    # 단, sparse 정확 토큰 매칭이 강하면 (인덱스에 그 주제 페이지가 실재) dense 가
+    # 약해도 Wikidata 를 안 탄다 — 짧은 고유어 질의(지적도 등)는 dense 가 원래 낮음.
+    strong_sparse = any(
+        float(h.get("sparse_norm") or 0.0) >= 0.7 for h in raw_hits[:10]
+    )
+    if (
+        not site_hint and not direct_url
+        and best_score < _WEAK_HIT_THRESHOLD and not strong_sparse
+    ):
         url = await official_site.lookup(req.query)
         if url:
             direct_url = url
@@ -706,13 +717,17 @@ async def navigate(req: QueryRequest) -> QueryResponse:
             "rerank_score": (
                 s
                 + _ELEMENT_RERANK_WEIGHT * element_score
+                + _SPARSE_RERANK_WEIGHT * float(h.get("sparse_norm") or 0.0)
                 + _boost(h, keyword, current_state_id, target_domain)
             ),
         })
     ranked.sort(key=lambda x: x["rerank_score"], reverse=True)
 
     weak_unscoped_search = (
-        best_score < _WEAK_HIT_THRESHOLD and not site_hint and not direct_url
+        best_score < _WEAK_HIT_THRESHOLD
+        and not site_hint
+        and not direct_url
+        and not strong_sparse
     )
     ranked = _relevant_ranked_candidates(
         ranked,

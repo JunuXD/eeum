@@ -78,11 +78,12 @@
 - `lookup(query: str) -> str | None` — query 핵심어 → Wikidata SEARCH → P856(official website) 추출. cross-site 의도 + 인덱스 cold 일 때만 호출
 - `reset_cache() -> None`
 
-## `vector_store.py` — Qdrant (page 단위)
-- `ensure_collection() -> None` — startup. 컬렉션 없으면 생성 (cosine, dim 1536, payload index `state_id`)
+## `vector_store.py` — Qdrant (page 단위, dense+sparse 하이브리드)
+- `ensure_collection() -> None` — startup. 컬렉션 없으면 생성 (cosine dim 1536 + named sparse "sparse" IDF modifier, payload index `state_id`). 기존 컬렉션에 sparse 없으면 경고만 (dense 단독 강등 — 재크롤 시 자동 해소)
+- `sparse_vector(text: str, url: str = "") -> SparseVector | None` — 요약/질의 텍스트(+URL 토큰) → sparse. crc32 토큰 인덱스, presence 가중(max), 한국어 문자 bigram 0.4, URL 토큰 0.7
 - `upsert_state(state_id, url, summary, vector, element_names=None, target_elements=None, page_identity=None, is_login_page=False, requires_auth=False, rerank_vector=None) -> int` — **1 URL state = 1 point**. payload에 identity-first summary, page_identity, element_names, D2Snap target_elements, auth 메타, 사전계산 rerank_vector 저장
 - `heal_target_element(state_id, *, old_xpath, new_xpath, new_text, new_locator) -> bool` — 클라이언트 resolver 의 보정 매칭(heal) 결과 반영. old_xpath (없으면 locator role+accessible_name) 로 기존 항목을 찾아 xpath/text/semantic_locator 교체. 못 찾으면 추가하지 않고 False
-- `search(query_vector: list[float], top_k=5) -> list[dict]` — Qdrant score와 URL state payload 리스트
+- `search(query_vector: list[float], top_k=5, query_text=None) -> list[dict]` — 하이브리드 검색. dense cosine 이 `score`, sparse 는 질의별 max 정규화한 `sparse_norm`(0~1) 별도 필드 (caller rerank 가 가중 합산). sparse 전용 hit 는 score=0 으로 덧붙음. query_text 없거나 sparse 실패 시 dense 단독
 
 ## `graph.py` — Neo4j
 - `ensure_constraints() -> None` — startup. `State.state_id` UNIQUE
