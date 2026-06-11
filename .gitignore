@@ -38,6 +38,9 @@ coverage.xml
 .pytype/
 .ruff_cache/
 
+# JavaScript
+node_modules/
+
 # IDE / editor
 .idea/
 .vscode/
@@ -52,6 +55,7 @@ Thumbs.db
 # Logs
 *.log
 logs/
+.eeum/
 
 # Docker / data volumes (로컬 바인드 사용 시)
 qdrant_storage/

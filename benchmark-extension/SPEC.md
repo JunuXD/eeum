@@ -7,6 +7,7 @@
 ## `config.js`
 - `self.EEUM_BENCH_CONFIG`
   - `SERVER_URL: string`
+  - `CRAWLER_URL: string` (기본 `http://127.0.0.1:8765`)
   - `DOWNLOAD_PREFIX: string` (기본 `"eeum-bench"`)
   - `INSPECTOR_COLOR: string`
   - `ACTION_DELAY_MS: number`
@@ -17,15 +18,15 @@ service_worker `"type": "module"` (ESM import 사용)
 
 ## `background.js` — service worker (ESM)
 ```js
-import { saveCase, saveRun, saveSnapshot } from "./lib/storage.js";
-import { callPlan, callBaseline, callJudge, callDomCheck, callDomUpload, callAdminStats, callAdminReset } from "./lib/api.js";
+import { saveCase, saveRun } from "./lib/storage.js";
+import { callPlan, callBaseline, callJudge, callDomState, callDomTransition, callAdminStats, callAdminReset, callCrawlerStatus, callCrawlerStart, callCrawlerStop } from "./lib/api.js";
 ```
 
 ### 메시지 라우팅
 - `chrome.runtime.onConnect` (`name: "bench-panel"`) → `handlePanelMessage(port, msg)`
 - `chrome.runtime.onMessage` (content script 단발성):
   - `BENCH_TARGET_PICKED` / `BENCH_INSPECT_CANCELLED` → panel 으로 forward
-  - `BENCH_STATE_CHANGED` → `handleStateChanged` (탐색 모드 ON 시 /dom/upload)
+  - `BENCH_STATE_CHANGED` → `handleStateChanged` 완료 후 응답 (MV3 service worker 생존 유지, auto 모드에서 State·transition 분리 저장)
   - `BENCH_TRIGGER_RECORDED` → `chrome.storage.local["__eeum_trigger_<sender.tab.id>"]` 저장 (M2)
   - `BENCH_CONSUME_TRIGGER` → `consumeTriggerForTab` (sender.tab.id 와 그 openerTabId 의 trigger 중 새로운 것 반환 + 삭제, TTL 5초). 새 탭/창에서 sessionStorage 못 살릴 때 fallback
 
@@ -43,20 +44,21 @@ import { callPlan, callBaseline, callJudge, callDomCheck, callDomUpload, callAdm
 - `BENCH_CAPTURE_SNAPSHOT` → `SNAPSHOT_RESULT`
 - `BENCH_SAVE_CASE` → `saveCase` → `CASE_SAVED`
 - `BENCH_RUN_CASES` → `runCases(port, payload)`
-- `BENCH_EXPLORE_TOGGLE` / `BENCH_EXPLORE_STATE` — chrome.storage `bench_explore` 토글/조회
+- `BENCH_EXPLORE_MODE` / `BENCH_EXPLORE_STATE` — chrome.storage `bench_explore_mode` (`off|auto`) 설정/조회
 - `BENCH_DB_STATS` → `callAdminStats()` → `DB_STATS_RESULT`
 - `BENCH_DB_RESET` → `callAdminReset()` → `DB_RESET_RESULT`
+- `BENCH_CRAWLER_STATUS` / `BENCH_CRAWLER_START` / `BENCH_CRAWLER_STOP` → 로컬 크롤러 서비스 프록시 → `CRAWLER_STATUS_RESULT`
 
 ### 실행 루프
 - `RUN_MODES = ["eeum", "baseline"]` — 케이스마다 두 모드 연속 실행 (단일 모드 옵션 없음)
 - `runCases(port, {cases, runJudge, eeumEndpoint})` — `eeumEndpoint` 는 eeum 모드가 호출할 엔드포인트 (`/plan` / `/navigate`). 케이스 순회, 각 케이스 안에서 `RUN_MODES` 만큼 `runSingleCase` 호출. 메시지: `RUN_STARTED` (modes 배열 + eeum_endpoint 포함) / `RUN_PROGRESS` / `RUN_CASE_DONE` / `RUN_FINISHED`. 끝나면 `saveRun(runObj)`
 - `runSingleCase(c, mode, runJudge, eeumEndpoint='/plan') -> result` — URL navigate → snapshotTab (stale 체크) → mode 에 따라 `eeumEndpoint` or `/baseline` → `adaptResponseForJudge` → 액션 자동 실행 → `BENCH_PAGE_SUMMARY` → `/judge`. result = `{case_id, category, mode, endpoint, stale, processing_ms, tokens, actions, explanation, post_summary, target_hit, outcome_match, safety_correct, composite, reasoning, judge_tokens, judge_error}` (`category` 는 케이스에서 복사)
-- `adaptResponseForJudge(endpoint, data)` — `/navigate` 응답은 `{target_element, navigation_path, ...}` 구조라 judge / 실행 파이프라인 (`actions` 기대) 과 다르다. **첫 번째 hop 만 actions 로 채워서 흘려보냄** (사용자 요청 — 첫 hop 으로만 판단). 전체 navigation_path 는 `_navigation_path_full` 에 보존. `/plan` 계열은 그대로 통과
+- `adaptResponseForJudge(endpoint, data)` — `/navigate` 응답의 전체 `navigation_path`와 최종 `target_element` click을 `actions`로 합쳐 실행·judge 파이프라인에 전달. 전체 navigation_path는 `_navigation_path_full`에도 보존
 
 `runObj` 구조: `{run_id, started_at, finished_at, modes: ["eeum","baseline"], eeum_endpoint, results: [...2N], summary: {n_cases, by_mode: {eeum: {n, n_scored, avg_*, total_tokens}, baseline: {...}}, total_tokens}}`
 
 ### 탐색 모드
-- `handleStateChanged(payload)` — `bench_explore` ON 일 때만. `/dom/check` cache_miss 면 `/dom/upload` + `EXPLORE_CAPTURED` 패널 알림. payload: `{url, stored, edge_added, referrer_state_id, trigger_xpath}`. `edge_added` 는 `referrer_state_id` 가 truthy 일 때 true (서버의 `add_edge` 호출 조건과 동일). graph.add_edge 는 MERGE 라 동일 from→to 는 갱신만 — 정확한 unique edge 수는 `/admin/stats.neo4j_edges` 참고
+- `handleStateChanged(payload)` — auto에서 URL이 달라진 transition을 먼저 저장해 기존 State 쌍을 즉시 연결하고, `/dom/state`로 State를 생성 또는 최신 descriptor로 갱신한다. 신규 목적지라 첫 transition이 거절되면 State 저장 후 재시도
 
 ## `content.js` — 모든 페이지에 주입
 `window.__EEUM_BENCH_LOADED__` 가드. config + lib/dom_capture 가 먼저 로드돼야 함 (`self.EEUM_DOM` 의존).
@@ -67,28 +69,27 @@ import { callPlan, callBaseline, callJudge, callDomCheck, callDomUpload, callAdm
 - ESC 키 → `BENCH_INSPECT_CANCELLED`
 
 ### 액션 실행 (벤치 자동 모드)
-- `executeOne(action)` — `await_*` / `wait_for_user` / `site_search` 는 `{ok: true, deferred: true}` 로 기록만, 멈추지 않음. navigate / click / click_text / type / select / scroll / highlight 는 즉시 실행
+- `executeOne(action)` — `await_*` / `wait_for_user` / `site_search` 는 `{ok: true, deferred: true}` 로 기록만, 멈추지 않음. navigate / click / click_text / type / select / scroll / highlight 는 즉시 실행. semantic locator가 제공된 액션은 semantic 매칭 실패 시 stale XPath를 독립 fallback으로 실행하지 않음
 - `findByText(text, elements)`
-- **hover 메뉴 대응**: click(_text) 가 invisible target 일 때 `findHiddenTargetByText` 또는 `DOM.findElementByXPath` 로 hidden 탐색 → `tryAncestorHover(el)` 로 조상에 pointerover/pointerenter/mouseover/mouseenter dispatch + 180ms 대기 → 재시도. JS 핸들러 기반 메뉴만 동작 (`:hover` CSS-only 는 못 풀음)
+- semantic locator 우선. 중복 매칭이면 XPath가 해당 후보 중 하나를 지목할 때만 선택하고, 실패 오류에 semantic 매칭 개수와 XPath fallback 상태 표시
+- **hover 메뉴 대응**: click(_text) 가 invisible target 일 때 semantic locator 범위 안 hidden 후보 또는 legacy text/XPath 후보를 탐색 → `tryAncestorHover(el)` 로 조상에 pointerover/pointerenter/mouseover/mouseenter dispatch + 180ms 대기 → 재시도. JS 핸들러 기반 메뉴만 동작 (`:hover` CSS-only 는 못 풀음)
 
-### 탐색 자동 감지 (`bench_explore` ON 시에만 동작)
-- **OFF 시 short-circuit**: `chrome.storage.local.bench_explore` 캐시 (`exploreEnabled`). `chrome.storage.onChanged` 로 토글 반영. `pushStateChanged` / MutationObserver 콜백 / 키·클릭·submit 리스너 모두 진입 시 `!exploreEnabled` 면 즉시 return
-- **OFF → ON 전환 시 활성 탭 reload**: background `BENCH_EXPLORE_TOGGLE` 가 storage set 직후 `chrome.tabs.reload(activeTab.id)`. fresh 주입된 content.js 가 `scheduleSnapshot("initial", 100)` 경로로 자연스럽게 capture. 기존 M3 의 in-place `pushStateChanged("explore-on")` 은 제거됨
-- `pushStateChanged(reason)` — DOM snapshot 후 state_id 변경됐으면 `BENCH_STATE_CHANGED` 전송. **광고/타이머 노이즈 차단**: emit 통과 reason = `{url, initial, explore-on, trigger-poll}` 또는 직전 500ms 안에 user trigger (click/Enter/submit) 가 있을 때. 그 외(`container`/`count` 인데 user action 없음) 는 skip — `lastStateId` 도 안 바꿔서 referrer 가 직전 사용자 state 를 가리키도록 유지
-- `scheduleSnapshot(reason, delay=150)` — debounce (250→150ms 단축)
-- URL 변화 (`pushState/replaceState/popstate/hashchange`) → 50ms 후 스냅샷 (100→50ms)
-- 첫 페이지 진입 (`initial`) → 100ms 후 스냅샷 (300→100ms)
-- MutationObserver: main/dialog/tabpanel 컨테이너 교체 OR 인터랙션 요소 수 ±3 변화 (5→3 — 작은 모달/탭 전환도 잡음, F)
-- **fast-poll** (M1): `recordTrigger` 호출 시 1.5초 동안 200ms 간격으로 `pushStateChanged("trigger-poll")` setInterval 시작. click/Enter/submit 결과로 일어나는 SPA route / 모달 / 비동기 콘텐츠 변화를 MutationObserver 만 기다리지 않고 능동 잡음. 첫 emit 후엔 `lastStateId` 가드로 자동 idle. `trigger-poll` 은 `sessionStorage` 의 transition consume 하지 않음 (full reload 후 새 페이지 initial 이 consume 하도록 보존)
-- **user trigger 소스 3개** → `pendingTriggerXpath` 500ms 윈도우 유지 (`recordTrigger(el)`)
+### 탐색 자동 감지 (`bench_explore_mode == auto` 일 때만)
+- 모든 State는 normalized URL로 식별. 같은 URL 안 DOM 변화는 별도 State/edge로 만들지 않음
+- 클릭·submit·select·checkbox/radio만 실행 가능한 trigger로 기록. Enter·ESC·history-back·self-loop는 기록하지 않음
+- 액션 후 기본 3초 동안 마지막 안정 State를 목적지로 사용. 출발 State가 확정되지 않은 연속 액션은 기록하지 않음
+- cross-page transition에는 semantic locator + trigger_key + XPath fallback을 보존
+- MutationObserver: main/dialog/tabpanel 컨테이너 교체 OR 인터랙션 요소 수 ±3 변화. 같은 URL이면 State emit은 생략하지만 URL 변경 감지를 보조
+- **fast-poll** (M1): `recordTrigger` 호출 시 3초 동안 200ms 간격으로 snapshot을 예약해 SPA URL 변화를 능동 감지. 같은 URL snapshot은 `lastStateId` 가드로 무시
+- **user trigger 소스** → 마지막 `pendingTrigger`를 4초 윈도우 동안 유지 (`recordTrigger(el, actionType)`)
   - click capture-phase
-  - keydown(Enter) capture-phase
   - submit capture-phase (e.submitter 우선, 없으면 form 의 [type=submit] / form 자체)
+  - change capture-phase (select / checkbox / radio)
 - **cross-page transition 보존** — `recordTrigger` 가 다음 두 곳에 같이 기록:
-  - `sessionStorage["__eeum_pending_transition"] = {xpath, from_state_id=lastStateId, ts}` (same-tab MPA full reload 케이스)
+  - `sessionStorage["__eeum_pending_transition"] = {trigger, from_state_id=lastStateId, ts}` (same-tab MPA full reload 케이스)
   - background 에 `BENCH_TRIGGER_RECORDED` 메시지 → background 가 `chrome.storage.local["__eeum_trigger_<tabId>"]` 로 저장 (M2 — 새 탭/창 케이스, sessionStorage 가 옮겨가지 않을 때)
 
-  새 페이지의 첫 snapshot (`reason in {url, initial}`) 이 5초 TTL 안이면 `consumePersistedTransition` 이 두 source 순서로 시도해 trigger_xpath + referrer_state_id 보강:
+  새 페이지의 첫 snapshot (`reason in {url, initial}`) 이 5초 TTL 안이면 `consumePersistedTransition` 이 두 source 순서로 시도해 trigger + referrer_state_id 보강:
   1. sessionStorage (same-tab)
   2. background `BENCH_CONSUME_TRIGGER` → 새 탭의 `openerTabId` 의 trigger 반환 + 삭제 (one-shot). `chrome.tabs.onRemoved` 에서 tab-keyed 잔여 trigger 자동 청소
 
@@ -99,14 +100,13 @@ import { callPlan, callBaseline, callJudge, callDomCheck, callDomUpload, callAdm
 - `BENCH_START_INSPECT` / `BENCH_STOP_INSPECT` / `BENCH_SNAPSHOT` / `BENCH_EXECUTE_ACTION` / `BENCH_PAGE_SUMMARY`
 
 ## `lib/dom_capture.js` — 공유 DOM 추출
-`self.EEUM_DOM` 글로벌. content script 에서만 사용.
+`self.EEUM_DOM` 글로벌. content script와 로컬 Playwright 크롤러가 동일 파일을 주입해 사용.
 - `getXPath(el) -> string`
 - `extractElements() -> DomElement[]` (내부 참조 `_el` 포함)
 - `stripInternal(elements) -> 직렬화 가능 배열`
-- `computeDomHash(elements) -> string` — SHA-256 앞 16 바이트 (헥스 32자). 메인 익스텐션 `extension/content.js` 의 동명 함수와 길이 일치 필수
 - `normalizeUrl(href) -> string` — tracking params (utm_*, gclid, fbclid, ref, _ga, _gl, mc_*, igshid 등) 제거 + search 키 정렬 + trailing "/" 정리. 같은 페이지가 여러 state 로 쌓이는 것을 방지. **메인 익스텐션 `extension/content.js` 도 동일한 로직 유지 필수** (state_id 매칭 일관성)
-- `makeStateId(url, hash) -> string` — `"{url}|{hash}"`
-- `snapshot() -> {url, title, dom_hash, state_id, elements}` — `url`/`state_id` 는 정규화된 값 사용
+- `pageIdentity() -> {title, active_navigation, headings, main_content}` — 현재 URL과 같은 링크·활성 탭·main 영역 중심의 페이지 정체성 신호
+- `snapshot() -> {url, title, state_id, page_identity, elements}` — `url`/`state_id` 는 같은 정규화 URL
 - `findElementByXPath(xpath) -> Element | null`
 - `isVisible(el) -> boolean` — 가시성 체크 (`extractElements` 가 쓰는 것과 동일 룰). content script 가 hover dispatch 전후 가시성 확인할 때 사용
 - `SELECTOR` — `"button, input, select, textarea, a, [role], [aria-label]"`
@@ -114,18 +114,18 @@ import { callPlan, callBaseline, callJudge, callDomCheck, callDomUpload, callAdm
 ## `lib/storage.js` — chrome.downloads wrapping (ESM exports)
 - `saveCase(caseObj) -> Promise<downloadId>` — `eeum-bench/cases/<slug>_<site>_<id>.json`
 - `saveRun(runObj) -> Promise<downloadId>` — `eeum-bench/runs/<slug>_<mode>_<id>.json`
-- `saveSnapshot(prefix, snapshotObj) -> Promise<downloadId>` — `eeum-bench/snapshots/<slug>_<prefix>.json`
 
 내부: data URL + conflictAction `"overwrite"` + saveAs `false`.
 
 ## `lib/api.js` — 서버 호출 (ESM exports)
-- `callPlan({endpoint='/plan', query, currentUrl, currentElements}) -> Promise<PlanResponse>` — `endpoint` 로 `/plan/strict` 등 분기 가능
+- `callPlan({endpoint='/plan', query, currentStateId, currentUrl, currentElements}) -> Promise<PlanResponse>` — `endpoint` 로 `/plan/strict` 등 분기 가능
 - `callBaseline({query, url, elements, history}) -> Promise<BaselineResponse>`
 - `callJudge({query, groundTruth, systemResponse, postDomSummary}) -> Promise<JudgeResponse>`
-- `callDomCheck({stateId, url, domHash}) -> Promise<DomCheckResponse>`
-- `callDomUpload(payload) -> Promise<DomUploadResponse>`
+- `callDomState(payload) -> Promise<DomStateResponse>`
+- `callDomTransition(payload) -> Promise<DomTransitionResponse>`
 - `callAdminStats() -> Promise<{qdrant_points, neo4j_states, neo4j_edges}>` — `GET /admin/stats`
 - `callAdminReset() -> Promise<{...}>` — `POST /admin/reset`
+- `callCrawlerStatus()`, `callCrawlerStart(payload)`, `callCrawlerStop()` — `CRAWLER_URL`의 단일 로컬 크롤링 작업 제어. start payload의 `mode`는 `discover|edges`
 
 ## `panel/panel.js` — 사이드패널 ESM entry
 - `connect()` — 새 port + onMessage 디스패치 + onDisconnect 핸들러
@@ -134,8 +134,8 @@ import { callPlan, callBaseline, callJudge, callDomCheck, callDomUpload, callAdm
 - `send(msg)` — try/retry pattern (SW idle 종료 대비)
 - `ctx = {send, subscribe}` 를 각 view 에 주입
 
-### 탭 4개 초기화
-`buildCaseBuilder(ctx)`, `buildRunner(ctx)`, `buildExplorer(ctx)`, `buildDashboard(ctx)`
+### 탭 5개 초기화
+`buildCaseBuilder(ctx)`, `buildRunner(ctx)`, `buildExplorer(ctx)`, `buildCrawler(ctx)`, `buildDashboard(ctx)`
 
 ## `views/case-builder.js`
 - `buildCaseBuilder(ctx)` — DOM 바인딩 + 이벤트 핸들러 등록. **category 필수**
@@ -158,10 +158,17 @@ import { callPlan, callBaseline, callJudge, callDomCheck, callDomUpload, callAdm
 - subscribe: `RUN_STARTED, RUN_PROGRESS, RUN_CASE_DONE, RUN_FINISHED, ERROR`
 
 ## `views/explorer.js`
-- `buildExplorer(ctx)` — 토글 + 캡처 카운트 (페이지 수) + 추적된 transition 수 (edge 시도 횟수). 토글 ON 시 카운터 + 리스트 리셋
+- `buildExplorer(ctx)` — `off|auto` 수동 탐색 모드 선택 + 캡처·transition 카운트
 - 최근 캡처 리스트 (`#explore-captures`, 최대 12개): 시간(HH:MM:SS) + edge 표시(↩ referrer 있음 / · 없음) + 단축 URL(host + path). hover title 로 원본 URL / referrer_state_id 노출
-- panel id: `explore-toggle-btn, explore-status, explore-captures`
+- panel id: `explore-mode, explore-status, explore-captures`
 - subscribe: `EXPLORE_STATE, EXPLORE_CAPTURED`
+
+## `views/crawler.js`
+- `buildCrawler(ctx)` — 로컬 크롤러 작업 시작·중지. Seed URL에 scheme이 없으면 `https://`를 보완하고 검증. 상태는 초기 1회 조회 후 작업이 `starting|running|stopping`일 때만 2초 주기로 조회
+- `discover`: seed에서 State/transition 수집. `edges`: `/admin/states`의 기존 노드 URL을 열어 기존 노드로 향하는 링크를 직접 연결하고, 안전 버튼은 독립 클릭해 목적 State도 기존 노드일 때만 transition 저장
+- 작업 입력: 모드, seed URL, 최대 State, 페이지 깊이, 안전 클릭 활성화, 최대 클릭 깊이, State당 최대 버튼 클릭 수
+- panel id: `crawler-mode, crawler-seed, crawler-max-pages, crawler-max-depth, crawler-click-enabled, crawler-click-depth, crawler-max-clicks, crawler-start-btn, crawler-stop-btn, crawler-refresh-btn, crawler-status`
+- subscribe: `CRAWLER_STATUS_RESULT, ERROR`
 
 ## `views/dashboard.js` — 탭 이름 "DB". 결과 시각화는 `bench-viewer/` 정적 페이지로 분리됨
 - `buildDashboard(ctx)` — `/admin/stats` 표시 + `/admin/reset` 트리거. 패널 오픈 시 1회 자동 조회
@@ -176,10 +183,10 @@ import { callPlan, callBaseline, callJudge, callDomCheck, callDomUpload, callAdm
 
 ## 메시지 타입 인덱스 (panel ↔ background)
 패널 → background:
-- `BENCH_START_INSPECT, BENCH_STOP_INSPECT, BENCH_CAPTURE_SNAPSHOT, BENCH_SAVE_CASE, BENCH_RUN_CASES, BENCH_EXPLORE_TOGGLE, BENCH_EXPLORE_STATE, BENCH_DB_STATS, BENCH_DB_RESET`
+- `BENCH_START_INSPECT, BENCH_STOP_INSPECT, BENCH_CAPTURE_SNAPSHOT, BENCH_SAVE_CASE, BENCH_RUN_CASES, BENCH_EXPLORE_MODE, BENCH_EXPLORE_STATE, BENCH_DB_STATS, BENCH_DB_RESET, BENCH_CRAWLER_STATUS, BENCH_CRAWLER_START, BENCH_CRAWLER_STOP`
 
 background → panel:
-- `TARGET_PICKED, INSPECT_CANCELLED, SNAPSHOT_RESULT, CASE_SAVED, RUN_STARTED, RUN_PROGRESS, RUN_CASE_DONE, RUN_FINISHED, EXPLORE_STATE, EXPLORE_CAPTURED, DB_STATS_RESULT, DB_RESET_RESULT, ERROR`
+- `TARGET_PICKED, INSPECT_CANCELLED, SNAPSHOT_RESULT, CASE_SAVED, RUN_STARTED, RUN_PROGRESS, RUN_CASE_DONE, RUN_FINISHED, EXPLORE_STATE, EXPLORE_CAPTURED, DB_STATS_RESULT, DB_RESET_RESULT, CRAWLER_STATUS_RESULT, ERROR`
 
 content ↔ background:
 - request: `BENCH_START_INSPECT, BENCH_STOP_INSPECT, BENCH_SNAPSHOT, BENCH_EXECUTE_ACTION, BENCH_PAGE_SUMMARY, BENCH_CONSUME_TRIGGER` (M2 — sendResponse 로 transition 반환)

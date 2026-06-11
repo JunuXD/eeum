@@ -13,11 +13,17 @@
 - `embed_one(text: str) -> list[float]` — 1건 wrapper
 
 ## `page_summary.py` — 페이지 단위 요약 + 설명 (두 용도 분리)
-- `summarize(url: str, elements) -> str` — **Qdrant 임베딩 입력용**. 검색 친화적 키워드/동의어 ("~하고 싶어", "장바구니/카트/cart") 포함하도록 prompt 명시. SUMMARY_MODEL (기본 `gpt-4.1-nano`) 1회 호출. 길이 가변. 실패 시 fallback (URL + 짧은 텍스트 조합)
+- `summarize(url: str, elements, page_identity=None) -> str` — **Qdrant 임베딩 입력용**. title/활성 내비게이션/main 제목·콘텐츠를 페이지 정체성 1순위로 사용하고, 전체 인터랙션 요소는 가능한 행동 보조 신호로 분리. SUMMARY_MODEL (기본 `gpt-4.1-nano`) 1회 호출
 - `describe(url: str, elements) -> str` — **사용자 노출용 (page-explain 응답)**. 평서체 2~4문장. 검색용 동의어 나열·"~하고 싶어"류 사용자 의도 모방 표현 금지. summarize 와 동일 모델 호출. 동어반복 없는 자연스러운 페이지 설명. `/navigate` 의 `resolution=page_explain` 분기에서 사용. 실패 시 fallback (URL + 요소 텍스트 일부)
+- `element_names(elements, limit=80) -> list[str]` — accessible name/aria/text/placeholder에서 짧고 중복 없는 인터랙션 이름 수집. 광고·배너·닫기·더보기 노이즈 제외
+- `target_elements(elements, limit=80) -> list[dict]` — D2Snap 방식으로 인터랙션 요소의 XPath, semantic locator, 의미 속성, hierarchy를 보존
+- `rerank_text(url: str, names: list[str], page_identity=None) -> str` — `/navigate` 2차 cosine 재랭킹용 identity-first 텍스트. 현재 선택 메뉴·주요 콘텐츠와 가능한 행동을 구분
 
 ## `intent.py` — `/navigate` 키워드 추출 + 모호도 판정
-- `extract(query: str, history: list[dict] | None = None, current_url: str | None = None) -> dict` — `{keyword, site_hint, value, ambiguous, clarifying_question}`. 짧은 chat 호출(temp=0).
+- `extract(query: str, history: list[dict] | None = None, current_url: str | None = None) -> dict` — `{keyword, operation, element_name, target_page, site_hint, value, ambiguous, clarifying_question}`. 현재 URL + 이전 1~2턴 + 현재 요청을 라벨이 붙은 단일 user 컨텍스트로 합쳐 짧은 chat 1회 호출(temp=0).
+  - `operation`: 합친 최종 요청의 작업 종류 (`click` / `navigate` / `search` / `type` / `select` / `inspect`)
+  - `element_name`: 사용자가 찾거나 누르려는 화면상 요소 이름
+  - `target_page`: 해당 요소가 있을 것으로 기대되는 출발 페이지/서비스 화면
   - `value`: 검색/입력 의도 시 사용자가 입력하려는 값 (form-input)
   - `ambiguous=true` + `clarifying_question`: 지시 대명사뿐 / 단어 하나로 의도 광범위 / 사이트 후보 다수 / 동작 미정 등일 때. `/navigate` 가 이 경우 검색 건너뛰고 재질문 응답 (resolution=needs_clarification)
   - `history`: 이전 1~2턴 (user/assistant) 을 LLM 메시지로 동봉. 직전 봇이 clarifying_question 을 던졌고 현재 사용자가 그 답이면 직전 user 요청 + 현재 답을 합쳐 의도 결정 (예: 직전 "주문 내역" + 봇 "어느 쇼핑몰?" + 현재 "쿠팡" → keyword="주문 내역", site_hint="coupang.com", ambiguous=false). 시간순 list, role 은 user/assistant 만 채택
@@ -25,9 +31,9 @@
   - JSON 실패 시 query 그대로 반환 (ambiguous=False)
 
 ## `query_llm.py` — `/navigate` 최종 결정자 (LLM 1회)
-- `decide(*, query, keyword, value, site_hint, candidates, graph_hops, current_url, current_state_id, current_elements, direct_url, used_direct, used_official) -> dict` — LLM 에 **page 단위 후보 리스트 (summary 포함)** + 그래프 hops + 현재 페이지 elements + fallback_url 컨텍스트를 주고 JSON 한 덩어리로 결정 받음. 응답: `{target_index, navigation_path, reasoning, resolution, notice}`
-- 환각 방지: `target_index` 는 후보 인덱스 한정, click(_text) xpath/text 는 graph_hops 또는 current_page.elements 의 값에서만 골라쓰도록 system prompt 명시
-- same_page 일 때 navigation_path 는 빈 배열 [] (클라이언트가 current_elements 매칭)
+- `decide(*, query, keyword, operation, element_name, target_page, value, site_hint, candidates, graph_hops, current_url, current_state_id, current_elements, direct_url, used_direct, used_official) -> dict` — LLM 에 URL 후보와 D2Snap `target_elements` 선택용 의미 정보, graph hops를 주고 `{target_index, target_element_index, reasoning, notice}`를 받음. **resolution/navigation_path는 서버가 생성**
+- 환각 방지: 최종 타겟은 `target_index + target_element_index`로만 선택. prompt에서 외부 페이지 텍스트를 신뢰 불가 데이터로 명시. 액션 작성 권한 자체가 없으므로 화이트리스트 검증 기계 불필요
+- same_page 일 때 navigation_path 는 빈 배열 []. 이 후보의 `target_elements`는 caller 가 클라이언트가 보낸 현재 DOM 에서 새로 추출한 최신 값으로 교체해 둔다
 - JSON 파싱/검증 실패 시 caller (query.py) 가 결정적 fallback 으로 자동 전환
 
 ## `llm.py` — `/plan` 계열 메인 LLM 호출
@@ -46,7 +52,7 @@
 - `detect(url, elements) -> {is_login_page: bool, requires_auth: bool}`
   - `is_login_page`: URL 에 `/login`/`/signin` 등 OR `<input type=password>` + 짧은 폼(≤12) + 로그인 키워드 1+
   - `requires_auth`: URL path 가 `/mypage`/`/account`/`/cart`/`/orders` 등 패턴. 로그인 페이지 자체는 False
-- `/dom/upload` 와 `/navigate` cold-start 인덱싱 양쪽에서 호출 → Qdrant payload + Neo4j State 노드 속성으로 저장
+- `/dom/state` 수집 경로에서 호출 → Qdrant payload + Neo4j State 노드 속성으로 저장. `/navigate` 요청은 State를 추가하지 않음
 
 ## `safety.py` — 결정적 안전 게이트 (`/plan` 후처리)
 - `is_dangerous_target(el: DomElement) -> bool` — button/a 텍스트에 S1 키워드(발급/신청/결제/...) 포함
@@ -74,16 +80,20 @@
 
 ## `vector_store.py` — Qdrant (page 단위)
 - `ensure_collection() -> None` — startup. 컬렉션 없으면 생성 (cosine, dim 1536, payload index `state_id`)
-- `upsert_state(state_id, url, dom_hash, summary, vector, is_login_page=False, requires_auth=False) -> int` — **1 state = 1 point**. point id 는 state_id 의 UUIDv5 → 자동 overwrite. payload: `{state_id, url, dom_hash, summary, is_login_page, requires_auth}`. 반환: 항상 1
-- `search(query_vector: list[float], top_k=5) -> list[dict]` — `{score, state_id, url, dom_hash, summary, is_login_page, requires_auth}` 리스트
+- `upsert_state(state_id, url, summary, vector, element_names=None, target_elements=None, page_identity=None, is_login_page=False, requires_auth=False, rerank_vector=None) -> int` — **1 URL state = 1 point**. payload에 identity-first summary, page_identity, element_names, D2Snap target_elements, auth 메타, 사전계산 rerank_vector 저장
+- `heal_target_element(state_id, *, old_xpath, new_xpath, new_text, new_locator) -> bool` — 클라이언트 resolver 의 보정 매칭(heal) 결과 반영. old_xpath (없으면 locator role+accessible_name) 로 기존 항목을 찾아 xpath/text/semantic_locator 교체. 못 찾으면 추가하지 않고 False
+- `search(query_vector: list[float], top_k=5) -> list[dict]` — Qdrant score와 URL state payload 리스트
 
 ## `graph.py` — Neo4j
 - `ensure_constraints() -> None` — startup. `State.state_id` UNIQUE
 - `close() -> None` — shutdown
-- `state_exists(state_id) -> bool` — State 노드 존재 여부. `/dom/check` 히트 판정용
-- `upsert_state(state_id, url, dom_hash, is_login_page=False, requires_auth=False) -> None` — MERGE + auth 메타 SET
-- `add_edge(from_state_id, to_state_id, trigger_xpath, trigger_text) -> None` — MERGE 엣지. 같은 (from,to) 면 trigger 갱신
-- `shortest_path(from_state_id, to_state_id) -> list[dict]` — 최대 hop 20. 각 hop = `{trigger_xpath, trigger_text, from_url, to_url}`
+- `state_exists(state_id) -> bool` — State 노드 존재 여부. State 신규 판정과 transition 양 끝 검증에 사용
+- `list_states(limit=5000) -> list[dict]` — 기존 State의 `state_id/url` 목록. edge 보강 crawler 입력용
+- `upsert_state(state_id, url, is_login_page=False, requires_auth=False) -> None` — MERGE + auth 메타 SET
+- `add_transition(from_state_id, to_state_id, action_type, trigger_key, semantic_locator, xpath_fallback, trigger_text, action_value=None) -> bool` — semantic trigger별 edge 저장
+- `record_transition_result(from_state_id, to_state_id, trigger_key, located, action_succeeded, xpath_fallback=None) -> None` — 실행 통계와 최신 XPath 갱신
+- `heal_edge_trigger(from_state_id, to_state_id, trigger_key, *, new_xpath, new_text, new_locator) -> None` — 보정 매칭된 edge trigger 의 xpath/text/locator 교체. trigger_key 는 identity 라 불변
+- `shortest_path(from_state_id, to_state_id) -> list[dict]` — 최대 hop 20. 최단 경로 최대 50개 중 semantic locator 보유·실행 성공률 품질 합이 높은 경로를 단일 Cypher로 선택
 
 ## `session.py` — Postgres 세션 (TTL 7d sliding)
 - `touch_or_create(session_id: str | None) -> tuple[session_id, expires_at_iso]` — `session_meta.expires_at` UPSERT. 만료/없으면 새 UUID 발급

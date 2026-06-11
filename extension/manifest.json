@@ -8,8 +8,7 @@
     "activeTab",
     "scripting",
     "tabs",
-    "storage",
-    "webNavigation"
+    "storage"
   ],
   "host_permissions": ["<all_urls>"],
   "background": {
@@ -18,7 +17,7 @@
   "content_scripts": [
     {
       "matches": ["<all_urls>"],
-      "js": ["config.js", "content.js"],
+      "js": ["config.js", "generated/shared.js", "content.js"],
       "run_at": "document_idle",
       "all_frames": false
     }

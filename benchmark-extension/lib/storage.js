@@ -54,9 +54,3 @@ export async function saveRun(runObj) {
   const filename = `${slug}_${tag}_${runObj.run_id.slice(0, 8)}.json`;
   return downloadJSON("runs", filename, runObj);
 }
-
-export async function saveSnapshot(prefix, snapshotObj) {
-  const slug = isoSlug(new Date().toISOString());
-  const filename = `${slug}_${prefix}.json`;
-  return downloadJSON("snapshots", filename, snapshotObj);
-}

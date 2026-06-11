@@ -1,6 +1,6 @@
 // ============================================================
 // Content Script
-//   - 인터랙션 요소 추출 + xpath/dom_hash 계산
+//   - 인터랙션 요소 추출 + XPath/semantic locator 계산
 //   - background 의 REQUEST_DOM_SNAPSHOT 요청에 응답
 //   - 서버 액션(xpath) → 현재 DOM 의 요소로 변환 후 실행
 // ============================================================
@@ -12,6 +12,7 @@
   window.__EEUM_CONTENT_LOADED__ = true;
 
   const CFG = self.EEUM_CONFIG;
+  const SHARED = self.EEUM_SHARED;
 
   // ── 1. xpath 생성 ──────────────────────────────────────────
   function getXPath(el) {
@@ -35,7 +36,7 @@
 
   // ── 2. 인터랙션 요소 추출 ──────────────────────────────────
   const SELECTOR =
-    'button, input, select, textarea, a, [role], [aria-label]';
+    'button, input, select, textarea, a, dialog, [role], [aria-label], [aria-modal], [aria-expanded]';
   const REAL_CONTROL_SELECTOR = "button, input, select, textarea, a";
   const REAL_CONTROL_TAGS = new Set(["BUTTON", "INPUT", "SELECT", "TEXTAREA", "A"]);
 
@@ -48,6 +49,9 @@
   }
 
   function isMeaningful(el) {
+    if (el.tagName === "DIALOG" || el.hasAttribute("aria-modal") || el.hasAttribute("aria-expanded")) {
+      return true;
+    }
     // 진짜 컨트롤(button/input/select/textarea/a) 은 그대로 통과.
     if (REAL_CONTROL_TAGS.has(el.tagName)) return true;
     // [role] / [aria-label] 매치된 wrapper 는 내부에 진짜 컨트롤이 없을 때만 채택.
@@ -71,6 +75,7 @@
     for (const el of nodes) {
       if (!isVisible(el)) continue;
       if (!isMeaningful(el)) continue;
+      const locator = SHARED.semanticLocator(el);
       elements.push({
         tag: el.tagName.toLowerCase(),
         text: (el.innerText || safeValue(el) || "").trim().slice(0, 200),
@@ -78,10 +83,12 @@
         role: el.getAttribute("role") || null,
         xpath: getXPath(el),
         id: el.id || null,
+        class_name: typeof el.className === "string" ? el.className : null,
         href: el.tagName === "A" ? el.getAttribute("href") : null,
         type: el.getAttribute("type") || null,
         name: el.getAttribute("name") || null,
         placeholder: el.getAttribute("placeholder") || null,
+        semantic_locator: locator,
         _el: el, // 내부 참조 (직렬화 시 제거)
       });
     }
@@ -92,86 +99,62 @@
     return elements.map(({ _el, ...rest }) => rest);
   }
 
-  // ── 3. dom_hash 계산 (안정 식별자만, 순서 비의존) ───────────
-  // xpath 는 광고·배너·뉴스 회전 같은 비-구조적 변화에 idx 가 흔들려서 제외.
-  // id / aria-label / name / 짧고 숫자 없는 텍스트(레이블) 가 있는 요소만 채택.
-  // 결과를 정렬해 DOM 순서 변화에 무관하게 만든다.
-  function stableSignature(e) {
-    const text = (e.text || "").trim();
-    const stableText =
-      text.length >= 1 && text.length <= 20 && !/\d/.test(text);
-    if (!e.id && !e.aria_label && !e.name && !stableText) return null;
-    return [
-      e.tag,
-      e.id || "",
-      e.aria_label || "",
-      e.name || "",
-      e.role || "",
-      stableText ? text : "",
-    ].join("|");
-  }
-
-  async function computeDomHash(elements) {
-    const parts = elements.map(stableSignature).filter(Boolean);
-    parts.sort();
-    const sig = parts.join("\n");
-    const data = new TextEncoder().encode(sig);
-    const buf = await crypto.subtle.digest("SHA-256", data);
-    // SHA-256 앞 16 바이트 = 헥스 32자. benchmark-extension/lib/dom_capture.js 와 길이 일치 필수.
-    return Array.from(new Uint8Array(buf))
-      .slice(0, 16)
-      .map((b) => b.toString(16).padStart(2, "0"))
-      .join("");
-  }
-
-  // ── 4. 상태 식별자 ─────────────────────────────────────────
-  // URL 정규화 — 탐색 모드(관리자 익스텐션) 의 dom_capture.js 와 동일해야
-  // 같은 페이지가 Qdrant 에 1개 state 로 매칭됨.
-  const _TRACKING_PARAM_PREFIXES = ["utm_", "mc_", "ga_"];
-  const _TRACKING_PARAM_NAMES = new Set([
-    "gclid", "fbclid", "ref", "_ga", "_gl", "igshid", "yclid", "msclkid",
-    "dclid", "ttclid", "li_fat_id", "vero_id", "wickedid", "mkt_tok",
-  ]);
-  function normalizeUrl(href) {
-    try {
-      const u = new URL(href, location.href);
-      const toDelete = [];
-      for (const k of u.searchParams.keys()) {
-        const kl = k.toLowerCase();
-        if (_TRACKING_PARAM_NAMES.has(kl)) { toDelete.push(k); continue; }
-        if (_TRACKING_PARAM_PREFIXES.some((p) => kl.startsWith(p))) toDelete.push(k);
+  function pageIdentity() {
+    const clean = (value) => String(value || "").replace(/\s+/g, " ").trim();
+    const uniqueText = (nodes, limit, maxLength = 160) => {
+      const out = [];
+      const seen = new Set();
+      for (const el of nodes) {
+        if (!isVisible(el)) continue;
+        const text = clean(el.innerText || el.textContent).slice(0, maxLength);
+        const key = text.toLowerCase();
+        if (!text || seen.has(key)) continue;
+        seen.add(key);
+        out.push(text);
+        if (out.length >= limit) break;
       }
-      for (const k of toDelete) u.searchParams.delete(k);
-      const sorted = [...u.searchParams.entries()].sort(([a], [b]) => a.localeCompare(b));
-      u.search = "";
-      for (const [k, v] of sorted) u.searchParams.append(k, v);
-      if (u.pathname.length > 1 && u.pathname.endsWith("/")) {
-        u.pathname = u.pathname.replace(/\/+$/, "");
-      }
-      if (u.hash === "#") u.hash = "";
-      return u.toString();
-    } catch (_) {
-      return href;
+      return out;
+    };
+    const activeNodes = Array.from(document.querySelectorAll(
+      '[aria-current]:not([aria-current="false"]), [aria-selected="true"]'
+    ));
+    for (const el of document.querySelectorAll("a[href], [role='tab'], [role='menuitem']")) {
+      const classes = String(el.className || "").toLowerCase().split(/\s+/);
+      const matchesCurrentUrl =
+        el.tagName === "A" && normalizeUrl(el.href) === normalizeUrl(location.href);
+      const hasActiveClass = classes.some((name) =>
+        ["active", "selected", "current", "on", "is-active", "is-selected"].includes(name)
+      );
+      if (matchesCurrentUrl || hasActiveClass) activeNodes.push(el);
     }
+    const headingNodes = document.querySelectorAll("h1, h2, h3, [role='heading']");
+    const main = document.querySelector("main, [role='main'], article");
+    const mainNodes = main
+      ? main.querySelectorAll("h1, h2, h3, [role='heading'], article a")
+      : [];
+    return {
+      title: clean(document.title).slice(0, 200),
+      active_navigation: uniqueText(activeNodes, 12, 80),
+      headings: uniqueText(headingNodes, 16),
+      main_content: uniqueText(mainNodes, 24),
+    };
   }
 
-  function makeStateId(url, hash) {
-    return `${url}|${hash}`;
+  // ── 3. URL 정규화 / state_id ───────────────────────────────
+  // 탐색 모드(관리자 익스텐션) 의 dom_capture.js 와 동일해야
+  // 같은 페이지가 Qdrant 에 1개 state 로 매칭됨.
+  function normalizeUrl(href) {
+    return SHARED.normalizeUrl(href);
   }
 
-  // ── 8. xpath → index 변환 (액션 실행 직전) ─────────────────
-  function findIndexByXpath(xpath, elements) {
-    return elements.findIndex((e) => e.xpath === xpath);
-  }
-
-  function findByText(text, elements) {
-    const t = (text || "").trim();
-    if (!t) return -1;
-    // 완전 일치 우선, 그 다음 부분 일치
-    let idx = elements.findIndex((e) => e.text === t);
-    if (idx >= 0) return idx;
-    return elements.findIndex((e) => e.text && e.text.includes(t));
-  }
+  // ── 8. 다신호 스코어드 resolver (액션 실행 직전) ─────────────
+  // 저장된 descriptor(xpath / semantic_locator / text)는 각각 후보 "수집" 신호일 뿐,
+  // 최종 선택은 descriptor 전체와의 일치 점수로 한다.
+  //  - DOM 재배열로 xpath 가 다른 요소를 가리키면 의미 신호 0점 → 기각 (오클릭 방지)
+  //  - 이름이 살짝 바뀐 요소("장바구니" → "장바구니 (3)")는 fuzzy 이름 매칭으로 보정하고,
+  //    보정 결과(heal)를 background 로 올려 서버 저장본을 갱신하게 한다.
+  const RESOLVE_MIN_SCORE = 2;
+  const RESOLVE_TIE_MARGIN = 0.25;
 
   // hover-driven 메뉴 대응 — visible 필터 무시하고 DOM 트리에서 target 찾기.
   // click 직전 hidden target 의 visible 조상에 hover event dispatch → JS 메뉴
@@ -186,23 +169,142 @@
       return null;
     }
   }
-  function findHiddenTargetByText(text) {
-    const t = (text || "").trim();
-    if (!t) return null;
-    const all = Array.from(document.querySelectorAll(SELECTOR));
-    let exact = null;
-    let partial = null;
-    let partialLen = Infinity;
-    for (const el of all) {
-      const elText = (el.innerText || el.value || "").trim();
-      if (!elText) continue;
-      if (elText === t) { exact = el; break; }
-      if (elText.includes(t) && elText.length < partialLen) {
-        partial = el;
-        partialLen = elText.length;
+
+  function elementText(el) {
+    return ((el.innerText || el.textContent || "") + "").trim();
+  }
+
+  // 정확 일치 3 / 숫자 무시 일치 2.5 / 한쪽 포함 1.5 / 불일치 0
+  function nameSimilarity(stored, actual) {
+    if (!stored || !actual) return 0;
+    if (stored === actual) return 3;
+    const a = SHARED.normalizeText(stored, { numbers: false });
+    const b = SHARED.normalizeText(actual, { numbers: false });
+    if (a && a === b) return 2.5;
+    if (a && b && (b.includes(a) || a.includes(b))) return 1.5;
+    return 0;
+  }
+
+  function scoreCandidate(el, ctx) {
+    const { locator, xpathEl, text } = ctx;
+    let semantic = 0;
+    let structural = 0;
+    if (xpathEl && el === xpathEl) structural += 2;
+    if (locator) {
+      // role 이 둘 다 있는데 다르면 종류가 다른 컨트롤 — 후보 자격 박탈
+      if (locator.role && SHARED.implicitRole(el) !== locator.role) {
+        return null;
+      }
+      if (locator.role) semantic += 1.5;
+      const nameScore = nameSimilarity(
+        locator.accessible_name, SHARED.accessibleName(el)
+      );
+      semantic += nameScore;
+      if (locator.accessible_name && nameScore === 0) semantic -= 1;
+      if (locator.href) {
+        const href = el.getAttribute
+          ? SHARED.structuralHref(el.getAttribute("href"))
+          : null;
+        if (href && href === locator.href) semantic += 2;
+        else if (href) semantic -= 2;
       }
     }
-    return exact || partial;
+    if (text) {
+      const elText = elementText(el);
+      if (elText === text) semantic += 2.5;
+      else if (elText && elText.includes(text)) semantic += 1.5;
+    }
+    const visible = isVisible(el) ? 0.75 : 0;
+    return { total: semantic + structural + visible, semantic };
+  }
+
+  function collectCandidates(ctx) {
+    const set = new Set();
+    if (ctx.xpathEl) set.add(ctx.xpathEl);
+    if (ctx.locator) {
+      for (const el of SHARED.findBySemanticLocator(ctx.locator)) set.add(el);
+    }
+    // fuzzy 보정 후보 — 정확 매칭(findBySemanticLocator)이 못 잡는 이름/텍스트 변화 대응
+    const storedName = (ctx.locator && ctx.locator.accessible_name) || "";
+    const storedHref = (ctx.locator && ctx.locator.href) || null;
+    if (storedName || storedHref || ctx.text) {
+      for (const el of document.querySelectorAll(SELECTOR)) {
+        if (set.has(el)) continue;
+        if (storedName && nameSimilarity(storedName, SHARED.accessibleName(el)) > 0) {
+          set.add(el);
+          continue;
+        }
+        if (storedHref) {
+          const href = SHARED.structuralHref(el.getAttribute("href"));
+          if (href && href === storedHref) {
+            set.add(el);
+            continue;
+          }
+        }
+        if (ctx.text) {
+          const t = elementText(el);
+          if (t && (t === ctx.text || t.includes(ctx.text))) set.add(el);
+        }
+      }
+    }
+    return [...set];
+  }
+
+  function resolveActionTarget(action) {
+    const locator = action.semantic_locator || null;
+    const text = (action.text || "").trim() || null;
+    const xpathEl = action.xpath ? findHiddenTargetByXpath(action.xpath) : null;
+    const ctx = { locator, text, xpathEl };
+
+    // 의미 신호가 전혀 없는 legacy 액션 — xpath 단독 수용 (검증 불가)
+    if (!locator && !text) {
+      return xpathEl
+        ? { el: xpathEl, healed: false }
+        : {
+            el: null,
+            reason: action.xpath ? `XPath 불일치: ${action.xpath}` : "locator 없음",
+          };
+    }
+
+    const scored = collectCandidates(ctx)
+      .map((el) => {
+        const score = scoreCandidate(el, ctx);
+        return score && { el, ...score };
+      })
+      .filter((c) => c && c.semantic > 0 && c.total >= RESOLVE_MIN_SCORE)
+      .sort((a, b) => b.total - a.total);
+
+    if (!scored.length) {
+      return { el: null, reason: "descriptor 와 일치하는 요소 없음" };
+    }
+    if (
+      scored.length > 1 &&
+      scored[0].total - scored[1].total < RESOLVE_TIE_MARGIN
+    ) {
+      return { el: null, reason: `후보 ${scored.length}개 동점 — 대상 특정 불가` };
+    }
+    const el = scored[0].el;
+    const healed =
+      (action.xpath && getXPath(el) !== action.xpath) ||
+      (locator && locator.accessible_name &&
+        SHARED.accessibleName(el) !== locator.accessible_name);
+    return { el, healed: !!healed };
+  }
+
+  // 보정 매칭 결과 — background 가 서버 저장본(Qdrant target_elements / Neo4j edge)
+  // 을 갱신할 수 있도록 새 descriptor 를 동봉.
+  function buildHealPayload(action, el) {
+    return {
+      state_id: normalizeUrl(location.href),
+      old_xpath: action.xpath || null,
+      trigger_key: action.trigger_key || null,
+      from_state_id: action.from_state_id || null,
+      to_state_id: action.to_state_id || null,
+      action_type: action.action_type || null,
+      xpath: getXPath(el),
+      text: elementText(el).slice(0, 120),
+      semantic_locator: SHARED.semanticLocator(el),
+    };
   }
   function dispatchHover(el) {
     const opts = { bubbles: true, cancelable: true, view: window };
@@ -312,7 +414,20 @@
       };
       const onClick = (e) => {
         const t = e.target;
-        const matched = targetEl === t || targetEl.contains(t);
+        const path = typeof e.composedPath === "function" ? e.composedPath() : [];
+        let matched =
+          targetEl === t || targetEl.contains(t) || path.includes(targetEl);
+        // 행 전체가 클릭 영역인 메뉴 (li > a 등) — 대상의 가까운 조상(≤3단계)을
+        // 클릭한 것도 대상 클릭으로 인정. 멀리 있는 컨테이너 클릭은 여전히 불인정.
+        if (!matched && t instanceof Element && t.contains(targetEl)) {
+          let node = targetEl.parentElement;
+          for (let hops = 0; node && hops < 3; hops++, node = node.parentElement) {
+            if (node === t) {
+              matched = true;
+              break;
+            }
+          }
+        }
         finish(matched);
       };
       document.addEventListener("click", onClick, true);
@@ -485,46 +600,44 @@
       return executeSiteSearch(action.query || "");
     }
 
-    // 요소 기반 액션 - 현재 DOM 에서 재추출 후 xpath → index 변환
+    // 요소 기반 액션 — 다신호 스코어드 resolver 로 현재 DOM 에서 대상 재해석
     let elements = extractElements();
+    const resolved = resolveActionTarget(action);
+    const el = resolved.el;
+    let index = el ? elements.findIndex((e) => e._el === el) : -1;
 
-    let index = -1;
-    if (action.type === "click_text" || action.type === "await_click_text") {
-      index = findByText(action.text, elements);
-    } else if (action.xpath) {
-      index = findIndexByXpath(action.xpath, elements);
-    }
-
-    // 1차 매칭 실패 — hover 메뉴 안 hidden element 가능성. 조상에 hover dispatch 후 재시도
-    let el = null;
-    if (index < 0) {
-      const hidden =
-        action.type === "click_text" || action.type === "await_click_text"
-          ? findHiddenTargetByText(action.text)
-          : (action.xpath ? findHiddenTargetByXpath(action.xpath) : null);
-      if (hidden) {
-        await tryAncestorHover(hidden);
-        elements = extractElements();
-        index =
-          action.type === "click_text" || action.type === "await_click_text"
-            ? findByText(action.text, elements)
-            : findIndexByXpath(action.xpath, elements);
-        if (index >= 0) {
-          el = elements[index]._el;
-        } else {
-          // hover 후에도 visible 안 됨 — hidden element 자체로 강제 시도
-          el = hidden;
-        }
-      }
-    } else {
-      el = elements[index]._el;
+    // 매칭됐지만 visible 목록에 없음 — hover 메뉴 안 hidden element 가능성.
+    // 조상에 hover dispatch 후 재추출. 여전히 hidden 이면 스코어 검증을 통과한
+    // 요소이므로 그대로 강제 시도한다.
+    if (el && index < 0) {
+      await tryAncestorHover(el);
+      elements = extractElements();
+      index = elements.findIndex((e) => e._el === el);
     }
 
     if (!el) {
       return {
         ok: false,
-        error: `요소를 찾을 수 없음 (${action.type}: ${action.xpath || action.text})`,
+        error: `요소를 찾을 수 없음 (${resolved.reason || "매칭 실패"})`,
       };
+    }
+
+    const heal = resolved.healed ? buildHealPayload(action, el) : null;
+
+    // 새 창/탭으로 새지 않게 현재 탭 고정 — 사이드패널이 창 단위라 새 창으로
+    // 흐름이 빠지면 이후 안내가 보이지 않는다. anchor/form 의 target 을 제거.
+    // (window.open 류는 background 가 새 탭 URL 을 현재 탭으로 끌어와 처리)
+    const anchor = el.closest ? el.closest("a[target]") : null;
+    if (anchor && anchor.getAttribute("target") !== "_self") {
+      anchor.setAttribute("target", "_self");
+    }
+    const ownerForm =
+      el.tagName === "FORM" ? el : el.form || (el.closest ? el.closest("form") : null);
+    if (ownerForm && ownerForm.getAttribute && ownerForm.getAttribute("target")) {
+      ownerForm.setAttribute("target", "_self");
+    }
+    if (el.getAttribute && el.getAttribute("formtarget")) {
+      el.setAttribute("formtarget", "_self");
     }
 
     el.scrollIntoView({ block: "center", behavior: "smooth" });
@@ -542,7 +655,7 @@
         userClicked &&
         ((tag === "a" && href && !href.startsWith("#")) ||
           el.getAttribute("type") === "submit");
-      return { ok: true, userClicked, timedOut, navigated: navigates, index };
+      return { ok: true, userClicked, timedOut, navigated: navigates, index, heal };
     }
 
     // await_type — 입력란 영구 하이라이트 + 유저가 직접 타이핑 OR "계속" 버튼.
@@ -556,7 +669,7 @@
         "input"
       );
       cleanup();
-      return { ok: true, userInteracted, finalValue, timedOut, index };
+      return { ok: true, userInteracted, finalValue, timedOut, index, heal };
     }
 
     // await_select — <select> 하이라이트 + 유저 직접 선택 OR "계속" 자동 선택.
@@ -568,7 +681,7 @@
         "change"
       );
       cleanup();
-      return { ok: true, userInteracted, finalValue, timedOut, index };
+      return { ok: true, userInteracted, finalValue, timedOut, index, heal };
     }
 
     await highlightElement(el);
@@ -576,21 +689,22 @@
     switch (action.type) {
       case "click":
       case "click_text":
-        el.click();
-        return { ok: true, index };
+        if (action.action_type === "submit" && el.tagName === "FORM") el.requestSubmit();
+        else el.click();
+        return { ok: true, index, heal };
       case "type":
         el.focus();
         el.value = action.value;
         el.dispatchEvent(new Event("input", { bubbles: true }));
         el.dispatchEvent(new Event("change", { bubbles: true }));
-        return { ok: true, index };
+        return { ok: true, index, heal };
       case "select":
         el.value = action.value;
         el.dispatchEvent(new Event("change", { bubbles: true }));
-        return { ok: true, index };
+        return { ok: true, index, heal };
       case "highlight":
         // 강조만 — 클릭은 하지 않음 (위험 동작은 사용자가 직접 누르도록)
-        return { ok: true, index };
+        return { ok: true, index, heal };
       default:
         return { ok: false, error: `알 수 없는 액션: ${action.type}` };
     }
@@ -608,14 +722,13 @@
       }
       if (msg.type === "REQUEST_DOM_SNAPSHOT") {
         const elements = extractElements();
-        const hash = await computeDomHash(elements);
         const url = normalizeUrl(location.href);
         sendResponse({
-          state_id: makeStateId(url, hash),
+          state_id: url,
           url,
-          dom_hash: hash,
           referrer_state_id: null,
           trigger_xpath: null,
+          page_identity: pageIdentity(),
           elements: stripInternal(elements),
         });
         return;

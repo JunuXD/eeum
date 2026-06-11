@@ -1,5 +1,5 @@
 // ============================================================
-// DOM 캡처 — 메인 익스텐션의 content.js 와 동일한 추출/해시 로직.
+// DOM 캡처 — 메인 익스텐션의 content.js 와 동일한 추출/정규화 로직.
 // 케이스 라벨링 시점, 실행 직전, 실행 후 검증까지 같은 형태로 쓴다.
 //
 // self.EEUM_DOM 로 노출. content script 진입점에서 호출.
@@ -9,43 +9,16 @@
   "use strict";
 
   if (self.EEUM_DOM) return;
+  const SHARED = self.EEUM_SHARED;
 
-  const SELECTOR = "button, input, select, textarea, a, [role], [aria-label]";
+  const SELECTOR = "button, input, select, textarea, a, dialog, [role], [aria-label], [aria-modal], [aria-expanded]";
   const REAL_CONTROL_SELECTOR = "button, input, select, textarea, a";
   const REAL_CONTROL_TAGS = new Set(["BUTTON", "INPUT", "SELECT", "TEXTAREA", "A"]);
 
   // URL 정규화 — 같은 페이지가 utm_*, fragment, trailing-slash 차이로 별개 state 가
   // 되는 문제 방지. state_id 와 payload url 양쪽에서 같은 정규화된 값을 사용.
-  const _TRACKING_PARAM_PREFIXES = ["utm_", "mc_", "ga_"];
-  const _TRACKING_PARAM_NAMES = new Set([
-    "gclid", "fbclid", "ref", "_ga", "_gl", "igshid", "yclid", "msclkid",
-    "dclid", "ttclid", "li_fat_id", "vero_id", "wickedid", "mkt_tok",
-  ]);
   function normalizeUrl(href) {
-    try {
-      const u = new URL(href, location.href);
-      // tracking params 제거
-      const toDelete = [];
-      for (const k of u.searchParams.keys()) {
-        const kl = k.toLowerCase();
-        if (_TRACKING_PARAM_NAMES.has(kl)) { toDelete.push(k); continue; }
-        if (_TRACKING_PARAM_PREFIXES.some((p) => kl.startsWith(p))) toDelete.push(k);
-      }
-      for (const k of toDelete) u.searchParams.delete(k);
-      // search 키 정렬 (순서만 다르면 같은 페이지로 처리)
-      const sorted = [...u.searchParams.entries()].sort(([a], [b]) => a.localeCompare(b));
-      u.search = "";
-      for (const [k, v] of sorted) u.searchParams.append(k, v);
-      // trailing slash 정리 — path 가 "/" 만 있으면 유지, 그 외는 끝 "/" 제거
-      if (u.pathname.length > 1 && u.pathname.endsWith("/")) {
-        u.pathname = u.pathname.replace(/\/+$/, "");
-      }
-      // hash 는 그대로 (SPA 라우팅 가능성 — 단 빈 "#" 는 제거)
-      if (u.hash === "#") u.hash = "";
-      return u.toString();
-    } catch (_) {
-      return href;
-    }
+    return SHARED.normalizeUrl(href);
   }
 
   function getXPath(el) {
@@ -75,6 +48,9 @@
   }
 
   function isMeaningful(el) {
+    if (el.tagName === "DIALOG" || el.hasAttribute("aria-modal") || el.hasAttribute("aria-expanded")) {
+      return true;
+    }
     if (REAL_CONTROL_TAGS.has(el.tagName)) return true;
     return !el.querySelector(REAL_CONTROL_SELECTOR);
   }
@@ -96,6 +72,7 @@
     for (const el of nodes) {
       if (!isVisible(el)) continue;
       if (!isMeaningful(el)) continue;
+      const locator = SHARED.semanticLocator(el);
       out.push({
         tag: el.tagName.toLowerCase(),
         text: (el.innerText || safeValue(el) || "").trim().slice(0, 200),
@@ -103,10 +80,12 @@
         role: el.getAttribute("role") || null,
         xpath: getXPath(el),
         id: el.id || null,
+        class_name: typeof el.className === "string" ? el.className : null,
         href: el.tagName === "A" ? el.getAttribute("href") : null,
         type: el.getAttribute("type") || null,
         name: el.getAttribute("name") || null,
         placeholder: el.getAttribute("placeholder") || null,
+        semantic_locator: locator,
         _el: el,
       });
     }
@@ -117,47 +96,55 @@
     return elements.map(({ _el, ...rest }) => rest);
   }
 
-  function stableSignature(e) {
-    const text = (e.text || "").trim();
-    const stableText = text.length >= 1 && text.length <= 20 && !/\d/.test(text);
-    if (!e.id && !e.aria_label && !e.name && !stableText) return null;
-    return [
-      e.tag,
-      e.id || "",
-      e.aria_label || "",
-      e.name || "",
-      e.role || "",
-      stableText ? text : "",
-    ].join("|");
-  }
-
-  async function computeDomHash(elements) {
-    const parts = elements.map(stableSignature).filter(Boolean);
-    parts.sort();
-    const sig = parts.join("\n");
-    const data = new TextEncoder().encode(sig);
-    const buf = await crypto.subtle.digest("SHA-256", data);
-    // SHA-256 앞 16 바이트 = 헥스 32자. collision 확률을 더 낮추기 위해 8→16 (I).
-    // extension/content.js 의 computeDomHash 와 동일 길이 유지 필수 (state_id 일관성).
-    return Array.from(new Uint8Array(buf))
-      .slice(0, 16)
-      .map((b) => b.toString(16).padStart(2, "0"))
-      .join("");
-  }
-
-  function makeStateId(url, hash) {
-    return `${url}|${hash}`;
+  function pageIdentity() {
+    const clean = (value) => String(value || "").replace(/\s+/g, " ").trim();
+    const uniqueText = (nodes, limit, maxLength = 160) => {
+      const out = [];
+      const seen = new Set();
+      for (const el of nodes) {
+        if (!isVisible(el)) continue;
+        const text = clean(el.innerText || el.textContent).slice(0, maxLength);
+        const key = text.toLowerCase();
+        if (!text || seen.has(key)) continue;
+        seen.add(key);
+        out.push(text);
+        if (out.length >= limit) break;
+      }
+      return out;
+    };
+    const activeNodes = Array.from(document.querySelectorAll(
+      '[aria-current]:not([aria-current="false"]), [aria-selected="true"]'
+    ));
+    for (const el of document.querySelectorAll("a[href], [role='tab'], [role='menuitem']")) {
+      const classes = String(el.className || "").toLowerCase().split(/\s+/);
+      const matchesCurrentUrl =
+        el.tagName === "A" && normalizeUrl(el.href) === normalizeUrl(location.href);
+      const hasActiveClass = classes.some((name) =>
+        ["active", "selected", "current", "on", "is-active", "is-selected"].includes(name)
+      );
+      if (matchesCurrentUrl || hasActiveClass) activeNodes.push(el);
+    }
+    const headingNodes = document.querySelectorAll("h1, h2, h3, [role='heading']");
+    const main = document.querySelector("main, [role='main'], article");
+    const mainNodes = main
+      ? main.querySelectorAll("h1, h2, h3, [role='heading'], article a")
+      : [];
+    return {
+      title: clean(document.title).slice(0, 200),
+      active_navigation: uniqueText(activeNodes, 12, 80),
+      headings: uniqueText(headingNodes, 16),
+      main_content: uniqueText(mainNodes, 24),
+    };
   }
 
   async function snapshot() {
     const elements = extractElements();
-    const hash = await computeDomHash(elements);
     const url = normalizeUrl(location.href);
     return {
       url,
       title: document.title,
-      dom_hash: hash,
-      state_id: makeStateId(url, hash),
+      state_id: url,
+      page_identity: pageIdentity(),
       elements: stripInternal(elements),
     };
   }
@@ -177,12 +164,14 @@
     getXPath,
     extractElements,
     stripInternal,
-    computeDomHash,
-    makeStateId,
+    pageIdentity,
     normalizeUrl,
     snapshot,
     findElementByXPath,
     isVisible,
+    semanticLocator: SHARED.semanticLocator,
+    findBySemanticLocator: SHARED.findBySemanticLocator,
+    triggerKey: SHARED.triggerKey,
     SELECTOR,
   };
 })();

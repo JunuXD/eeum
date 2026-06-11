@@ -3,7 +3,7 @@
 //   - config.js 로딩 (SERVER_URL 등)
 //   - sidebar <-> content script <-> server 메시지 라우팅
 //   - 세션 관리 (chrome.storage.local)
-//   - REST 호출: /dom/check, /dom/upload, /query
+//   - REST 호출: 계획·대화·그래프 실행 결과 API
 // ============================================================
 
 importScripts("config.js");
@@ -55,7 +55,7 @@ async function registerKnownSession(session_id) {
 // ── 플래닝 엔드포인트 선택 ─────────────────────────────────
 // /plan       — 자동 실행 + 안전 게이트 (기본)
 // /plan/strict — 모든 액션 사용자 위임 (await_*)
-// /navigate   — Qdrant + Neo4j 경로 탐색 (DB 사전 적재 필요, 실험중)
+// /navigate   — Qdrant + Neo4j 경로 탐색 (DB 사전 적재 필요)
 const DEFAULT_ENDPOINT = "/plan";
 const VALID_ENDPOINTS = new Set(["/plan", "/plan/strict", "/navigate"]);
 
@@ -69,10 +69,23 @@ async function getPlanningEndpoint() {
 
 function deferClickAction(a) {
   // /navigate 결과나 strict 외 경로에서도 자동 click 을 막아야 할 때 쓰는 헬퍼.
-  if (a.type === "click") return { type: "await_click", xpath: a.xpath };
-  if (a.type === "click_text") return { type: "await_click_text", text: a.text };
-  if (a.type === "type") return { type: "await_type", xpath: a.xpath, value: a.value };
-  if (a.type === "select") return { type: "await_select", xpath: a.xpath, value: a.value };
+  if (a.type === "click") {
+    const name = a.semantic_locator?.accessible_name || a.text || "";
+    return {
+      ...a,
+      type: "await_click",
+      instruction: name ? `'${name}' 항목을 클릭해주세요.` : "강조된 항목을 클릭해주세요.",
+    };
+  }
+  if (a.type === "click_text") {
+    return {
+      type: "await_click_text",
+      text: a.text,
+      instruction: `'${a.text}' 항목을 클릭해주세요.`,
+    };
+  }
+  if (a.type === "type") return { ...a, type: "await_type" };
+  if (a.type === "select") return { ...a, type: "await_select" };
   return a;
 }
 
@@ -163,8 +176,11 @@ async function postLog(role, content) {
 
 function describeAction(action) {
   switch (action.type) {
-    case "navigate":   return `${action.url} 로 이동`;
-    case "click":      return `요소 클릭 (${action.xpath})`;
+    case "navigate": {
+      const host = _hostnameOf(action.url);
+      return host ? `${host} 페이지로 이동` : "요청한 페이지로 이동";
+    }
+    case "click":      return "화면의 항목 클릭";
     case "click_text": return `"${action.text}" 클릭`;
     case "type": {
       const v = (action.value ?? "").length > 20
@@ -173,12 +189,44 @@ function describeAction(action) {
       return `"${v}" 입력`;
     }
     case "select":    return `"${action.value}" 선택`;
-    case "scroll":    return `${action.direction === "down" ? "아래로" : "위로"} 스크롤 (${action.amount}px)`;
-    case "highlight": return `요소 강조 (${action.xpath})`;
-    case "wait":      return `${action.ms}ms 대기`;
+    case "scroll":    return `${action.direction === "down" ? "아래로" : "위로"} 스크롤`;
+    case "highlight": return "요청한 항목 표시";
+    case "wait":      return "페이지 응답 대기";
     case "wait_for_user": return "사용자 확인 대기";
+    case "await_click":
+    case "await_click_text":
+      return action.instruction || "강조된 항목을 클릭해주세요.";
+    case "await_type":
+    case "await_select":
+      return instructionFor(action);
     default: return action.type;
   }
+}
+
+function userFacingError(error) {
+  const text = String(error || "");
+  console.warn("[eeum] action failed:", text);
+  if (/로드|load|timeout|시간 초과/i.test(text)) {
+    return "페이지 응답이 늦어 작업을 계속하지 못했습니다. 잠시 후 다시 시도해주세요.";
+  }
+  if (/찾|매칭|match|후보|동점|대상 특정|content script|응답 없음/i.test(text)) {
+    return "요청한 항목을 정확히 찾지 못했습니다. 페이지를 확인한 뒤 다시 요청해주세요.";
+  }
+  if (/브라우저 내부 페이지|restricted|navigate 액션/i.test(text)) {
+    return "현재 페이지에서는 이 작업을 실행할 수 없습니다. 이동할 사이트를 함께 알려주세요.";
+  }
+  return "작업을 완료하지 못했습니다. 페이지를 확인한 뒤 다시 시도해주세요.";
+}
+
+function userFacingAssistantText(content) {
+  const text = String(content || "").trim();
+  if (
+    /fallback|qdrant|neo4j|state_id|xpath|semantic locator|rerank/i.test(text) ||
+    (/후보|graph/i.test(text) && /검색|경로|선택|점수|페이지/i.test(text))
+  ) {
+    return "요청하신 작업을 진행할게요.";
+  }
+  return text;
 }
 
 function logFromOutgoing(msg) {
@@ -195,7 +243,7 @@ function logFromOutgoing(msg) {
     case "WAIT_FOR_USER":
       return { role: "wait", content: msg.payload.instruction };
     case "ACTION_ERROR":
-      return { role: "error", content: `오류: ${msg.payload.error}` };
+      return { role: "error", content: msg.payload.error };
     case "AUTOMATION_COMPLETE":
       return { role: "complete", content: "✅ 작업이 완료되었습니다!" };
     default:
@@ -206,6 +254,15 @@ function logFromOutgoing(msg) {
 // 사이드바로 보내는 메시지 = DB에 남는 메시지. 두 경로를 한 함수로 묶어
 // "UI에 보였는데 DB엔 없다"는 표류를 막는다.
 async function notifySidebar(port, msg) {
+  if (msg.type === "ASSISTANT_MESSAGE") {
+    msg = {
+      ...msg,
+      payload: {
+        ...msg.payload,
+        text: userFacingAssistantText(msg.payload?.text),
+      },
+    };
+  }
   port?.postMessage(msg);
   const log = logFromOutgoing(msg);
   if (log) await postLog(log.role, log.content);
@@ -260,7 +317,6 @@ async function callPlan(query, snapshot) {
       query,
       current_state_id: snapshot.state_id,
       current_url: snapshot.url,
-      current_dom_hash: snapshot.dom_hash,
       current_elements: snapshot.elements,
     });
     await saveSession(data.session_id, data.expires_at);
@@ -290,24 +346,27 @@ async function callPlan(query, snapshot) {
 
     const navPath = (data.navigation_path || []).map(deferClickAction);
     // target 이 빈 객체 (xpath 없음) 면 direct_navigate 폴백 — 최종 click 없음.
-    const hasTarget = target && (target.xpath || target.text);
+    const hasTarget = target && (target.xpath || target.semantic_locator);
     const finalClick = hasTarget
-      ? (target.text && target.text.trim()
-          ? [{ type: "await_click_text", text: target.text.trim() }]
-          : (target.xpath
-              ? [{ type: "await_click", xpath: target.xpath }]
-              : []))
+      ? [{
+          type: "await_click",
+          xpath: target.xpath || "",
+          semantic_locator: target.semantic_locator || null,
+          instruction: `'${target.text || target.semantic_locator?.accessible_name || target.tag || "강조된 항목"}'을 클릭해주세요.`,
+        }]
       : [];
-    // 서버의 reasoning 이 있으면 사용, 아니면 fallback 메시지.
-    const baseExplain = data.reasoning && data.reasoning.trim()
-      ? data.reasoning.trim()
-      : (target
-          ? `'${target.text || target.tag}' 요소를 찾았습니다.`
-          : "관련 요소를 찾지 못했습니다.");
-    // notice 가 있으면 explanation 위에 한 줄 더 붙임 (로그인 안내 등).
-    const explanation = data.notice
-      ? `⚠️ ${data.notice}\n${baseExplain}`
-      : baseExplain;
+    let explanation = "";
+    if (data.notice) {
+      explanation = data.notice;
+    } else if (data.resolution === "same_page") {
+      explanation = "현재 페이지에서 요청하신 항목을 찾았습니다.";
+    } else if (data.resolution === "graph_path" || data.resolution === "find_link") {
+      explanation = "요청하신 항목으로 이동할 수 있도록 안내할게요.";
+    } else if (data.resolution === "direct_navigate" || data.resolution === "official_lookup") {
+      explanation = "요청하신 페이지로 이동할게요.";
+    } else if (target) {
+      explanation = "요청하신 항목을 찾았습니다.";
+    }
     return {
       session_id: data.session_id,
       expires_at: data.expires_at,
@@ -358,7 +417,7 @@ async function ensureContentScript(tabId) {
   try {
     await chrome.scripting.executeScript({
       target: { tabId },
-      files: ["config.js", "content.js"],
+      files: ["config.js", "generated/shared.js", "content.js"],
     });
     return true;
   } catch (err) {
@@ -387,6 +446,9 @@ function isRestrictedUrl(url) {
 }
 
 function instructionFor(action) {
+  if (action.type === "await_click" || action.type === "await_click_text") {
+    return action.instruction || "강조된 항목을 클릭해주세요.";
+  }
   if (action.type === "await_type") {
     return `'${action.value}' 를 입력란에 직접 입력하거나 "계속" 버튼을 누르면 자동으로 입력합니다.`;
   }
@@ -394,6 +456,68 @@ function instructionFor(action) {
     return `'${action.value}' 를 드롭다운에서 직접 고르거나 "계속" 버튼을 누르면 자동 선택합니다.`;
   }
   return "";
+}
+
+// 액션 실행 동안 openerTabId 가 현재 탭인 onCreated 탭을 수집하는 watcher.
+// stop() 이 생성된 탭 id 목록을 반환.
+// 사이드패널이 창 단위라 흐름이 새 창/탭으로 빠지면 이후 안내가 보이지 않는다 —
+// content.js 가 target="_blank" 를 미리 제거하고, 그래도 window.open 류로 새 탭이
+// 뜨면 여기서 그 URL 을 현재 탭으로 끌어오고 새 탭은 닫는다 (현재 탭 고정).
+function watchOpenedTabs(openerTabId) {
+  const created = [];
+  const listener = (tab) => {
+    if (tab.openerTabId === openerTabId) created.push(tab.id);
+  };
+  chrome.tabs.onCreated.addListener(listener);
+  return () => {
+    chrome.tabs.onCreated.removeListener(listener);
+    return created;
+  };
+}
+
+// 새 탭이 실제 URL 을 받을 때까지 잠깐 대기 (window.open 직후엔 about:blank)
+async function waitForTabUrl(tabId, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab) return null;
+    const url = tab.pendingUrl || tab.url;
+    if (url && !/^about:/i.test(url)) return url;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  return null;
+}
+
+// 클릭 후 탭이 실제로 이동하는지 관찰 — content.js 의 navigated 휴리스틱은 예측일
+// 뿐이라 (같은 URL 클릭/SPA 는 false positive, JS 이동 버튼은 false negative)
+// 짧은 grace 동안 loading 전환 또는 URL 변경을 직접 본다.
+async function observeNavigation(tabId, beforeUrl, graceMs) {
+  const deadline = Date.now() + graceMs;
+  while (Date.now() < deadline) {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab) return false;
+    if (tab.status === "loading" || (tab.url && tab.url !== beforeUrl)) return true;
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  return false;
+}
+
+async function waitForTabReady(tabId, previousUrl, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  let sawTransition = false;
+  while (Date.now() < deadline) {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (tab && (tab.status === "loading" || tab.url !== previousUrl)) {
+      sawTransition = true;
+    }
+    if (sawTransition && tab?.status === "complete" && !isRestrictedUrl(tab.url)) {
+      await ensureContentScript(tabId);
+      await new Promise((r) => setTimeout(r, 500));
+      return true;
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  return false;
 }
 
 // 새 탭/chrome:// 같은 곳에서도 "X 사이트로 가줘" 류 요청은 처리한다 —
@@ -434,7 +558,7 @@ async function handleRestrictedPage(tabId, query, port) {
   const firstNav = actions[0];
   if (!firstNav || firstNav.type !== "navigate" || !firstNav.url) {
     throw new Error(
-      "현재 페이지(브라우저 내부)에서는 페이지 요소를 읽을 수 없어 자동화가 어려워요. " +
+      "현재 브라우저 페이지에서는 요청을 바로 실행하기 어려워요. " +
         "'쿠팡에서 X 검색해줘' / '주민등록등본 발급받고 싶어' 처럼 갈 사이트를 알려주시면 곧장 이동해드릴게요."
     );
   }
@@ -455,7 +579,7 @@ async function handleRestrictedPage(tabId, query, port) {
   // navigate된 새 페이지에 content script 주입 후 남은 액션 실행
   await ensureContentScript(tabId);
   await new Promise((r) => setTimeout(r, 800));
-  await runActions(remaining, tabId, port);
+  await runActions(remaining, tabId, port, { query });
 }
 
 // ── 액션 실행 파이프라인 ───────────────────────────────────
@@ -465,7 +589,41 @@ const runtime = {
   awaitingInputTabId: null, // await_type/await_select 진행 중일 때 set
 };
 
-async function runActions(actions, tabId, port) {
+// 요소 매칭이 필요한 액션 — 실패 시 도착 후 재계획 대상
+const ELEMENT_ACTION_TYPES = new Set([
+  "click", "click_text", "type", "select", "highlight",
+  "await_click", "await_click_text", "await_type", "await_select",
+]);
+
+// 도착 후 재계획 — 실행 중 요소 매칭이 실패하면 지금 페이지의 fresh DOM 으로
+// 같은 질의를 1회 재질의한다. 저장 descriptor 가 페이지 변경으로 통째로 죽었을 때의
+// 복구 경로. replanned 플래그로 무한 루프 방지.
+async function tryReplan(query, tabId, port) {
+  try {
+    const snapshot = await fetchCurrentSnapshot(tabId);
+    if (!snapshot?.state_id) return false;
+    await notifySidebar(port, {
+      type: "ASSISTANT_MESSAGE",
+      payload: { text: "페이지가 변경된 것 같아요. 현재 화면에서 다시 찾아볼게요." },
+    });
+    const response = await callPlan(query, snapshot);
+    const actions = response.actions || [];
+    if (!actions.length) return false;
+    if (response.explanation) {
+      await notifySidebar(port, {
+        type: "ASSISTANT_MESSAGE",
+        payload: { text: response.explanation },
+      });
+    }
+    await runActions(actions, tabId, port, { query, replanned: true });
+    return true;
+  } catch (err) {
+    console.warn("[eeum] replan failed:", err);
+    return false;
+  }
+}
+
+async function runActions(actions, tabId, port, opts = {}) {
   runtime.running = true;
   const total = actions.length;
 
@@ -482,8 +640,10 @@ async function runActions(actions, tabId, port) {
     // navigate 만 chrome.tabs.update 로 직접 처리하고, 그 외 액션은 에러.
     const tabInfo = await chrome.tabs.get(tabId).catch(() => null);
     const onRestricted = isRestrictedUrl(tabInfo?.url);
+    const beforeActionUrl = tabInfo?.url || "";
 
     let result;
+    let openedTabIds = [];
     if (onRestricted) {
       if (action.type === "navigate") {
         try {
@@ -511,25 +671,73 @@ async function runActions(actions, tabId, port) {
           payload: { instruction: instructionFor(action) },
         });
       }
+      if (action.type === "await_click" || action.type === "await_click_text") {
+        await notifySidebar(port, {
+          type: "ASSISTANT_MESSAGE",
+          payload: { text: instructionFor(action) },
+        });
+      }
 
+      const stopTabWatch = watchOpenedTabs(tabId);
       result = await sendToTab(tabId, {
         type: "EXECUTE_ACTION",
         payload: { action },
       });
+      openedTabIds = stopTabWatch();
 
       runtime.awaitingInputTabId = null;
     }
 
     if (!result || !result.ok) {
+      if (action.trigger_key && action.from_state_id && action.to_state_id) {
+        postJSON("/dom/transition/result", {
+          from_state_id: action.from_state_id,
+          to_state_id: action.to_state_id,
+          trigger_key: action.trigger_key,
+          located: false,
+          action_succeeded: false,
+          xpath_fallback: action.xpath || null,
+        }).catch(() => {});
+      }
+      // 요소 매칭 실패 — 지금 보고 있는 fresh DOM 으로 1회 재계획 시도
+      if (
+        !opts.replanned &&
+        opts.query &&
+        !onRestricted &&
+        ELEMENT_ACTION_TYPES.has(action.type) &&
+        (await tryReplan(opts.query, tabId, port))
+      ) {
+        return;
+      }
       await notifySidebar(port, {
         type: "ACTION_ERROR",
         payload: {
           stepIndex: i,
-          error: result?.error ?? "content script 응답 없음",
+          error: userFacingError(result?.error ?? "content script 응답 없음"),
         },
       });
       runtime.running = false;
       return;
+    }
+
+    // resolver 가 보정 매칭(heal)했으면 서버 저장본 갱신 — 페이지 변경 적응
+    if (result.heal) {
+      postJSON("/dom/element/heal", result.heal).catch(() => {});
+    }
+
+    if (action.trigger_key && action.from_state_id && action.to_state_id) {
+      const actionSucceeded =
+        action.type === "await_click" || action.type === "await_click_text"
+          ? !!result.userClicked
+          : true;
+      postJSON("/dom/transition/result", {
+        from_state_id: action.from_state_id,
+        to_state_id: action.to_state_id,
+        trigger_key: action.trigger_key,
+        located: true,
+        action_succeeded: actionSucceeded,
+        xpath_fallback: action.xpath || null,
+      }).catch(() => {});
     }
 
     if (result.waitForUser) {
@@ -562,10 +770,67 @@ async function runActions(actions, tabId, port) {
 
     port?.postMessage({ type: "ACTION_DONE", payload: { stepIndex: i } });
 
-    if (result.navigated) {
-      await new Promise((r) => setTimeout(r, 1500));
+    // 클릭이 그래도 새 탭/창을 열었으면 (window.open 류) 그 URL 을 현재 탭으로
+    // 끌어오고 새 탭은 닫는다 — 흐름과 사이드패널을 현재 탭에 고정.
+    const openedTabId = openedTabIds.length
+      ? openedTabIds[openedTabIds.length - 1]
+      : null;
+    if (openedTabId !== null) {
+      const openedUrl = await waitForTabUrl(openedTabId);
+      for (const id of openedTabIds) {
+        await chrome.tabs.remove(id).catch(() => {});
+      }
+      if (openedUrl) {
+        await chrome.tabs.update(tabId, { url: openedUrl }).catch(() => {});
+        const ready = await waitForTabReady(tabId, beforeActionUrl);
+        if (!ready) {
+          await notifySidebar(port, {
+            type: "ACTION_ERROR",
+            payload: {
+              stepIndex: i,
+              error: "이동한 페이지의 로드가 완료되지 않아 다음 동작을 안내하지 못했습니다.",
+            },
+          });
+          runtime.running = false;
+          return;
+        }
+      }
+    } else if (action.type === "navigate") {
+      // 명시적 navigate 는 이동이 보장된 액션 — 로드 완료를 그대로 기다린다
+      const ready = await waitForTabReady(tabId, beforeActionUrl);
+      if (!ready) {
+        await notifySidebar(port, {
+          type: "ACTION_ERROR",
+          payload: {
+            stepIndex: i,
+            error: "이동한 페이지의 로드가 완료되지 않아 다음 동작을 안내하지 못했습니다.",
+          },
+        });
+        runtime.running = false;
+        return;
+      }
     } else {
-      await new Promise((r) => setTimeout(r, CFG.ACTION_DELAY_MS));
+      // 클릭류 — 이동 여부를 관찰로 판단. 휴리스틱(result.navigated)은 grace 를
+      // 늘리는 힌트로만 쓰고, 이동이 관찰되지 않으면 에러 없이 다음 단계 진행.
+      const observed = await observeNavigation(
+        tabId, beforeActionUrl, result.navigated ? 4000 : 1200
+      );
+      if (observed) {
+        const ready = await waitForTabReady(tabId, beforeActionUrl);
+        if (!ready) {
+          await notifySidebar(port, {
+            type: "ACTION_ERROR",
+            payload: {
+              stepIndex: i,
+              error: "이동한 페이지의 로드가 완료되지 않아 다음 동작을 안내하지 못했습니다.",
+            },
+          });
+          runtime.running = false;
+          return;
+        }
+      } else {
+        await new Promise((r) => setTimeout(r, CFG.ACTION_DELAY_MS));
+      }
     }
   }
 
@@ -616,15 +881,18 @@ chrome.runtime.onConnect.addListener((port) => {
         if (response.needs_more_elements) {
           await notifySidebar(port, {
             type: "ASSISTANT_MESSAGE",
-            payload: { text: "관련 요소를 더 찾지 못했어요. 페이지를 스크롤하거나 다른 키워드로 다시 시도해주세요." },
+            payload: { text: "요청하신 항목을 찾지 못했어요. 페이지를 스크롤하거나 다른 표현으로 다시 요청해주세요." },
           });
         }
 
-        await runActions(response.actions || [], tabId, port);
+        await runActions(response.actions || [], tabId, port, {
+          query: msg.payload.text,
+        });
       } catch (err) {
+        console.error("[eeum] request failed:", err);
         await notifySidebar(port, {
           type: "ACTION_ERROR",
-          payload: { stepIndex: -1, error: String(err.message || err) },
+          payload: { stepIndex: -1, error: userFacingError(err.message || err) },
         });
       }
     } else if (msg.type === "STOP_AUTOMATION") {

@@ -9,6 +9,10 @@ function baseUrl() {
   return CFG.SERVER_URL.replace(/\/+$/, "");
 }
 
+function crawlerUrl() {
+  return CFG.CRAWLER_URL.replace(/\/+$/, "");
+}
+
 async function postJSON(path, body) {
   const res = await fetch(`${baseUrl()}${path}`, {
     method: "POST",
@@ -31,9 +35,29 @@ async function getJSON(path) {
   return res.json();
 }
 
-export async function callPlan({ endpoint = "/plan", query, currentUrl, currentElements }) {
+async function crawlerJSON(path, method = "GET", body = null) {
+  const res = await fetch(`${crawlerUrl()}${path}`, {
+    method,
+    headers: body ? { "Content-Type": "application/json" } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`${res.status} ${res.statusText} ${text.slice(0, 200)}`);
+  }
+  return res.json();
+}
+
+export async function callPlan({
+  endpoint = "/plan",
+  query,
+  currentStateId,
+  currentUrl,
+  currentElements,
+}) {
   return postJSON(endpoint, {
     query,
+    current_state_id: currentStateId || null,
     current_url: currentUrl,
     current_elements: currentElements,
   });
@@ -57,16 +81,12 @@ export async function callJudge({ query, groundTruth, systemResponse, postDomSum
   });
 }
 
-export async function callDomCheck({ stateId, url, domHash }) {
-  return postJSON("/dom/check", {
-    state_id: stateId,
-    url,
-    dom_hash: domHash,
-  });
+export async function callDomState(payload) {
+  return postJSON("/dom/state", payload);
 }
 
-export async function callDomUpload(payload) {
-  return postJSON("/dom/upload", payload);
+export async function callDomTransition(payload) {
+  return postJSON("/dom/transition", payload);
 }
 
 export async function callAdminStats() {
@@ -75,4 +95,16 @@ export async function callAdminStats() {
 
 export async function callAdminReset() {
   return postJSON("/admin/reset", {});
+}
+
+export async function callCrawlerStatus() {
+  return crawlerJSON("/jobs/current");
+}
+
+export async function callCrawlerStart(payload) {
+  return crawlerJSON("/jobs/start", "POST", payload);
+}
+
+export async function callCrawlerStop() {
+  return crawlerJSON("/jobs/stop", "POST", {});
 }

@@ -189,30 +189,57 @@
       return { ok: true };
     }
     if (action.type === "site_search") {
-      // 벤치 평가는 단일 응답 중심이므로 site_search 도 위임 분류.
       return { ok: true, deferred: true };
     }
 
     let elements = DOM.extractElements();
 
     let target = null;
-    if (action.type === "click_text") {
+    let semanticMatchCount = null;
+    let semanticMatches = [];
+    const allowLegacyFallback = !action.semantic_locator;
+    if (action.semantic_locator) {
+      semanticMatches = DOM.findBySemanticLocator(action.semantic_locator);
+      const visibleMatches = semanticMatches.filter(DOM.isVisible);
+      semanticMatchCount = visibleMatches.length;
+      if (visibleMatches.length === 1) target = visibleMatches[0];
+      else if (visibleMatches.length > 1 && action.xpath) {
+        const xpathTarget = DOM.findElementByXPath(action.xpath);
+        if (xpathTarget && visibleMatches.includes(xpathTarget)) target = xpathTarget;
+      }
+    }
+    if (!target && allowLegacyFallback && action.type === "click_text") {
       const idx = findByText(action.text, elements);
       if (idx >= 0) target = elements[idx]._el;
-    } else if (action.xpath) {
+    } else if (!target && allowLegacyFallback && action.xpath) {
       target = DOM.findElementByXPath(action.xpath);
     }
 
-    // hidden target 처리 — hover-driven 메뉴 안 element 인 경우 조상에 hover dispatch 후 재시도
-    if (!target || (target && !DOM.isVisible(target))) {
-      const hidden = target ||
-        (action.type === "click_text"
-          ? findHiddenTargetByText(action.text)
-          : null);
+    // hidden target 처리 — semantic locator 범위 안 후보도 조상 hover 후 재시도
+    if (!target || !DOM.isVisible(target)) {
+      let hidden = target;
+      if (!hidden && action.semantic_locator) {
+        if (semanticMatches.length === 1) hidden = semanticMatches[0];
+        else if (semanticMatches.length > 1 && action.xpath) {
+          const xpathTarget = DOM.findElementByXPath(action.xpath);
+          if (xpathTarget && semanticMatches.includes(xpathTarget)) hidden = xpathTarget;
+        }
+      } else if (!hidden && allowLegacyFallback && action.type === "click_text") {
+        hidden = findHiddenTargetByText(action.text);
+      }
       if (hidden) {
         await tryAncestorHover(hidden);
         elements = DOM.extractElements();
-        if (action.type === "click_text") {
+        if (action.semantic_locator) {
+          const visibleMatches = DOM.findBySemanticLocator(action.semantic_locator)
+            .filter(DOM.isVisible);
+          semanticMatchCount = visibleMatches.length;
+          if (visibleMatches.length === 1) target = visibleMatches[0];
+          else if (visibleMatches.length > 1 && action.xpath) {
+            const xpathTarget = DOM.findElementByXPath(action.xpath);
+            if (xpathTarget && visibleMatches.includes(xpathTarget)) target = xpathTarget;
+          }
+        } else if (action.type === "click_text") {
           const idx2 = findByText(action.text, elements);
           if (idx2 >= 0) target = elements[idx2]._el;
           else target = hidden;
@@ -224,9 +251,13 @@
     }
 
     if (!target) {
+      const locatorStatus = action.semantic_locator
+        ? `semantic locator ${semanticMatchCount === 0 ? "불일치" : `${semanticMatchCount}개 중복 매칭`}`
+        : "semantic locator 없음";
+      const fallbackStatus = action.xpath ? `XPath fallback 실패: ${action.xpath}` : "XPath fallback 없음";
       return {
         ok: false,
-        error: `요소를 찾을 수 없음 (${action.type}: ${action.xpath || action.text})`,
+        error: `요소를 찾을 수 없음 (${locatorStatus}, ${fallbackStatus})`,
       };
     }
 
@@ -236,7 +267,8 @@
     switch (action.type) {
       case "click":
       case "click_text":
-        target.click();
+        if (action.action_type === "submit" && target.tagName === "FORM") target.requestSubmit();
+        else target.click();
         return { ok: true };
       case "type":
         target.focus();
@@ -254,18 +286,17 @@
   }
 
   // ── 탐색 모드 자동 감지 ─────────────────────────────────────
-  // background 가 STATE_CHANGED 를 받아서 explore on 일 때만 /dom/upload 한다.
-  // 클릭 trigger_xpath 도 같이 실어줘서 그래프 엣지를 만들 수 있게 한다.
+  // background 가 STATE_CHANGED 를 받아서 explore auto일 때 State와 transition을 저장한다.
   let lastStateId = null;
   let previousStateId = null;
-  let pendingTriggerXpath = null;
+  let pendingTrigger = null;
   let pendingTriggerExpiresAt = 0;
-  const TRIGGER_WINDOW_MS = 500;
-  const OBSERVER_DEBOUNCE_MS = 150; // 250 → 150 (capture latency 단축)
+  const TRIGGER_WINDOW_MS = 4000;
+  const OBSERVER_DEBOUNCE_MS = 300;
   const ELEMENT_CHANGE_THRESHOLD = 3; // 5 → 3 — 작은 모달/탭 전환 (변화 2~4개) 잡기
   // recordTrigger 직후 click 으로 인한 변화를 빨리 잡기 위한 fast-poll. SPA/모달 등
   // MutationObserver 만 기다리지 않고 능동적으로 짧은 간격 polling.
-  const FAST_POLL_DURATION_MS = 1500;
+  const FAST_POLL_DURATION_MS = 3000;
   const FAST_POLL_INTERVAL_MS = 200;
   let fastPollInterval = null;
   let fastPollEndsAt = 0;
@@ -281,9 +312,9 @@
   // 만들어짐. resolve 시점에 ON 으로 확정되면 즉시 한 번 더 trigger 해서 보강.
   let exploreEnabled = false;
   try {
-    chrome.storage.local.get("bench_explore").then((res) => {
+    chrome.storage.local.get("bench_explore_mode").then((res) => {
       const wasEnabled = exploreEnabled;
-      exploreEnabled = !!res.bench_explore;
+      exploreEnabled = res.bench_explore_mode === "auto";
       if (exploreEnabled && !wasEnabled) {
         // storage 비동기 읽기 종료 시점에 ON 확정 — 한 번 더 capture (lastStateId
         // 가드로 중복 emit 안 됨). 이미 initial scheduleSnapshot 이 emit 했어도 무해.
@@ -291,8 +322,8 @@
       }
     });
     chrome.storage.onChanged.addListener((changes, area) => {
-      if (area !== "local" || !("bench_explore" in changes)) return;
-      exploreEnabled = !!changes.bench_explore.newValue;
+      if (area !== "local" || !("bench_explore_mode" in changes)) return;
+      exploreEnabled = changes.bench_explore_mode.newValue === "auto";
       // OFF→ON 시점의 capture 는 background 의 reload 가 담당. 여기선 플래그만 갱신.
     });
   } catch (_) {}
@@ -300,6 +331,7 @@
   async function pushStateChanged(reason) {
     // 탐색 모드 OFF — snapshot/메시지 둘 다 skip. 비용 0.
     if (!exploreEnabled) return;
+    const inTriggerWindow = Date.now() <= pendingTriggerExpiresAt;
     const snap = await DOM.snapshot();
     if (snap.state_id === lastStateId) {
       lastElementCount = snap.elements.length;
@@ -311,7 +343,6 @@
     //   reload 가 fresh content.js → "initial" 경로로 흐르게 함
     // - trigger-poll: recordTrigger 직후 fast-poll — user-driven 으로 간주
     // - container/count: DOM 변화만 — 직전 500ms in-memory trigger 가 있을 때만 기록
-    const inTriggerWindow = Date.now() <= pendingTriggerExpiresAt;
     const isPageEntry = reason === "url" || reason === "initial";
     const isUserPoll = reason === "trigger-poll";
     if (!isPageEntry && !inTriggerWindow && !isUserPoll) {
@@ -321,18 +352,18 @@
     }
     previousStateId = lastStateId;
     lastStateId = snap.state_id;
-    let triggerXpath = inTriggerWindow ? pendingTriggerXpath : null;
+    let trigger = inTriggerWindow ? pendingTrigger : null;
     // page entry — sessionStorage 에 직전 페이지에서 저장한 transition 이 있으면
     // trigger 와 referrer 를 같이 살린다 (full page load 후 in-memory 가 날아간 경우).
     // trigger-poll 은 sessionStorage 안 건드림 — 곧 이어올 새 페이지 initial 이 consume 하도록.
     if (reason === "url" || reason === "initial") {
       const persisted = await consumePersistedTransition();
       if (persisted) {
-        if (!triggerXpath) triggerXpath = persisted.xpath;
+        if (!trigger) trigger = persisted.trigger;
         if (!previousStateId) previousStateId = persisted.from_state_id;
       }
     }
-    pendingTriggerXpath = null;
+    pendingTrigger = null;
     pendingTriggerExpiresAt = 0;
     try {
       if (!chrome.runtime?.id) return;
@@ -342,9 +373,9 @@
           payload: {
             state_id: snap.state_id,
             url: snap.url,
-            dom_hash: snap.dom_hash,
             referrer_state_id: previousStateId,
-            trigger_xpath: triggerXpath,
+            trigger,
+            page_identity: snap.page_identity,
             elements: snap.elements,
           },
         })
@@ -378,7 +409,7 @@
   window.addEventListener("hashchange", () =>
     window.dispatchEvent(new Event("bench:urlchange"))
   );
-  window.addEventListener("bench:urlchange", () => scheduleSnapshot("url", 50));
+  window.addEventListener("bench:urlchange", () => scheduleSnapshot("url", 300));
 
   const MAIN_CONTAINERS = ['main', '[role="main"]', "dialog", '[role="tabpanel"]'];
   new MutationObserver((mutations) => {
@@ -413,11 +444,11 @@
   // openerTabId 의 trigger 를 fallback 으로 읽어옴 (M2).
   const SESSION_TRANSITION_KEY = "__eeum_pending_transition";
   const SESSION_TRANSITION_TTL_MS = 5000;
-  function persistTransitionForNextLoad(xpath) {
+  function persistTransitionForNextLoad(trigger) {
     try {
       sessionStorage.setItem(
         SESSION_TRANSITION_KEY,
-        JSON.stringify({ xpath, from_state_id: lastStateId, ts: Date.now() })
+        JSON.stringify({ trigger, from_state_id: lastStateId, ts: Date.now() })
       );
     } catch (_) {}
     // background 로도 통보 — 새 탭 transition (sessionStorage 안 옮겨가는 케이스)
@@ -427,7 +458,7 @@
       chrome.runtime
         .sendMessage({
           type: "BENCH_TRIGGER_RECORDED",
-          payload: { xpath, from_state_id: lastStateId },
+          payload: { trigger, from_state_id: lastStateId },
         })
         .catch(() => {});
     } catch (_) {}
@@ -440,7 +471,7 @@
         sessionStorage.removeItem(SESSION_TRANSITION_KEY);
         const obj = JSON.parse(raw);
         if (obj && Date.now() - (obj.ts || 0) <= SESSION_TRANSITION_TTL_MS) {
-          return { xpath: obj.xpath || null, from_state_id: obj.from_state_id || null };
+          return { trigger: obj.trigger || null, from_state_id: obj.from_state_id || null };
         }
       }
     } catch (_) {}
@@ -448,19 +479,27 @@
     try {
       if (!chrome.runtime?.id) return null;
       const resp = await chrome.runtime.sendMessage({ type: "BENCH_CONSUME_TRIGGER" });
-      if (resp && (resp.xpath || resp.from_state_id)) {
-        return { xpath: resp.xpath || null, from_state_id: resp.from_state_id || null };
+      if (resp && (resp.trigger || resp.from_state_id)) {
+        return { trigger: resp.trigger || null, from_state_id: resp.from_state_id || null };
       }
     } catch (_) {}
     return null;
   }
 
-  function recordTrigger(targetEl) {
-    if (!targetEl) return;
+  async function recordTrigger(targetEl, actionType) {
+    if (!targetEl || !lastStateId) return;
     const xpath = DOM.getXPath(targetEl);
-    pendingTriggerXpath = xpath;
+    const semanticLocator = DOM.semanticLocator(targetEl);
+    pendingTrigger = {
+      action_type: actionType,
+      trigger_key: await DOM.triggerKey(actionType, semanticLocator),
+      semantic_locator: semanticLocator,
+      xpath_fallback: xpath,
+      trigger_text: (targetEl.innerText || "").trim().slice(0, 200) || null,
+      action_value: actionType === "select" ? targetEl.value : null,
+    };
     pendingTriggerExpiresAt = Date.now() + TRIGGER_WINDOW_MS;
-    persistTransitionForNextLoad(xpath);
+    persistTransitionForNextLoad(pendingTrigger);
     startFastPoll();
   }
 
@@ -489,7 +528,7 @@
         fastPollInterval = null;
         return;
       }
-      pushStateChanged("trigger-poll");
+      scheduleSnapshot("trigger-poll", OBSERVER_DEBOUNCE_MS);
     }, FAST_POLL_INTERVAL_MS);
   }
 
@@ -499,7 +538,7 @@
       if (!exploreEnabled) return;
       const target = e.target.closest(DOM.SELECTOR);
       if (!target) return;
-      recordTrigger(target);
+      recordTrigger(target, "click");
     },
     true
   );
@@ -509,10 +548,7 @@
     "keydown",
     (e) => {
       if (!exploreEnabled) return;
-      if (e.key !== "Enter") return;
-      const target = e.target?.closest?.(DOM.SELECTOR) || e.target;
-      if (!target) return;
-      recordTrigger(target);
+      return;
     },
     true
   );
@@ -527,15 +563,29 @@
       // submit button 이 있으면 그 xpath 우선, 없으면 form 자체
       const submitter =
         e.submitter || form.querySelector('[type="submit"], button:not([type])');
-      recordTrigger(submitter || form);
+      recordTrigger(submitter || form, "submit");
+    },
+    true
+  );
+
+  document.addEventListener(
+    "change",
+    (e) => {
+      if (!exploreEnabled) return;
+      const target = e.target;
+      if (!target) return;
+      if (target.matches("select")) recordTrigger(target, "select");
+      else if (target.matches('input[type="checkbox"], input[type="radio"]')) {
+        recordTrigger(target, "check");
+      }
     },
     true
   );
 
   if (document.readyState === "complete") {
-    scheduleSnapshot("initial", 100);
+    scheduleSnapshot("initial", 300);
   } else {
-    window.addEventListener("load", () => scheduleSnapshot("initial", 100));
+    window.addEventListener("load", () => scheduleSnapshot("initial", 300));
   }
 
   // ── 페이지 요약 (judge 입력용 post_dom_summary) ─────────────

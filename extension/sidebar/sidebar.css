@@ -547,23 +547,6 @@ header {
   color: #8b0000;
 }
 
-.error-copy-btn {
-  display: inline-flex;
-  margin-top: 8px;
-  padding: 5px 9px;
-  border: 1px solid rgba(139,0,0,0.18);
-  border-radius: var(--radius-sm);
-  background: rgba(255,255,255,0.65);
-  color: #8b0000;
-  font-size: 12px;
-  font-family: inherit;
-  cursor: pointer;
-}
-
-.error-copy-btn:hover {
-  background: white;
-}
-
 .msg-bubble.wait-user {
   background: #f2fbf4;
   border-left: 3px solid var(--success);

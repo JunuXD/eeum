@@ -1,20 +1,20 @@
-# CLAUDE.md
+# AGENTS.md
 
-이 파일은 Claude Code 에게 주는 프로젝트 가이드. **세션마다 자동 로드되니 새 컨텍스트에서 매번 다시 설명할 필요 없도록 여기에 유지.**
+이 파일은 Coding Agents 에게 주는 프로젝트 가이드. **세션마다 자동 로드되니 새 컨텍스트에서 매번 다시 설명할 필요 없도록 여기에 유지.**
 
 ## 컨텍스트를 적게 쓰는 방법
 
 코드 전체를 읽지 말고 먼저 폴더별 **SPEC.md** 를 읽어 필요한 함수만 골라 보기.
 
-| 폴더 | SPEC | 무엇 |
-|---|---|---|
-| `server/services/` | `server/services/SPEC.md` | 서비스 모듈 공개 함수 signature + 한 줄 설명 |
-| `server/routers/` | `server/routers/SPEC.md` | FastAPI 엔드포인트 + 헬퍼 |
-| `extension/` | `extension/SPEC.md` | 사용자 익스텐션 JS (background/content/sidebar) |
+| 폴더                   | SPEC                          | 무엇                                                                         |
+| ---------------------- | ----------------------------- | ---------------------------------------------------------------------------- |
+| `server/services/`     | `server/services/SPEC.md`     | 서비스 모듈 공개 함수 signature + 한 줄 설명                                 |
+| `server/routers/`      | `server/routers/SPEC.md`      | FastAPI 엔드포인트 + 헬퍼                                                    |
+| `extension/`           | `extension/SPEC.md`           | 사용자 익스텐션 JS (background/content/sidebar)                              |
 | `benchmark-extension/` | `benchmark-extension/SPEC.md` | 관리자 익스텐션 JS (background/content/lib/views/panel). DB stats/reset 포함 |
-| `bench-viewer/` | — | 정적 결과 시각화 페이지 (`index.html` 을 브라우저에서 직접 열어 사용) |
+| `bench-viewer/`        | —                             | 정적 결과 시각화 페이지 (`index.html` 을 브라우저에서 직접 열어 사용)        |
 
-전체 구조·실행법은 [`README.md`](./README.md), 원래 설계 명세는 [`spec.md`](./spec.md).
+실행법은 [`README.md`](./README.md), 설계 명세는 [`spec.md`](./spec.md).
 
 ## SPEC 갱신 규칙 (필수)
 
@@ -42,17 +42,19 @@ private (`_` prefix) 함수와 한 모듈 내부에서만 쓰는 helper 는 SPEC
 ```
 
 핵심 엔드포인트:
+
 - `/plan`, `/plan/strict` — LLM 풀 파이프라인 (site_rules + few-shot + safety)
 - `/baseline` — 단일 LLM 호출 (벤치 비교 대상)
-- `/navigate` — Qdrant + Neo4j shortestPath + LLM 결정자 (사이트 간 경로 탐색)
+- `/navigate` — Qdrant URL 후보 + D2Snap target descriptor + 참고용 Neo4j shortestPath + LLM 결정자
 - `/judge` — LLM-as-judge 채점 (judge_tokens 별도)
-- `/dom/check`, `/dom/upload` — DB 채우기
+- `/dom/state`, `/dom/transition` — State와 실행 가능한 전이를 분리 저장
 - 응답 공통: `processing_ms` (서버 처리 시간) + `tokens: {prompt, completion, embedding, total}`
 
 DB 사용 현황:
+
 - **Qdrant + Neo4j 는 `/navigate` 전용**. `/plan` 계열은 stateless
-- **Qdrant 는 page (state) 단위**. 1 state = 1 point (vector = `page_summary` 의 임베딩). DOM element 단위 인덱싱 X — element 정보는 Neo4j edge 의 `trigger_xpath/text` 와 클라이언트가 매번 보내주는 `current_elements` 로만 사용
-- **탐색 모드 (관리자 익스텐션)** 에서만 DB 채워짐
+- **Qdrant 는 URL (state) 단위**. 1 URL = 1 point (vector = `page_summary` 의 임베딩). DOM element 단위 벡터 인덱싱은 없고, D2Snap-style `target_elements` descriptor를 payload에 함께 저장
+- **관리자 익스텐션 탐색 모드 또는 로컬 크롤러**에서만 DB 채워짐
 - 자세한 건 README "엔드포인트 요약" 표 + spec.md
 
 ## 자주 까먹는 것
@@ -61,7 +63,8 @@ DB 사용 현황:
 - 라우트 진입점마다 `metrics.start()` 한 번 부르고 응답에 `metrics.snapshot()` 으로 마무리
 - 메인 익스텐션에는 **explore 토글·서버 URL override·DB reset 이 없다** (모두 관리자 익스텐션으로 이동). DB stats 표시는 메인에도 남아 있음
 - 결과 시각화는 익스텐션 안이 아니라 `bench-viewer/index.html` (정적 페이지) 에서 함
-- `state_id = "{url}|{dom_hash}"` — `dom_hash` 는 SHA-256 앞 16바이트 (헥스 32자), 안정 시그너처 (id/aria_label/name/짧고 숫자 없는 텍스트만) 기반
+- `state_id = normalized_url`. DOM 해시는 사용하지 않는다. URL 정책 변경 후 `/admin/reset` 필수
+- 그래프 trigger는 표준 accessible name 기반 semantic locator를 우선 사용하고 XPath는 최신 fallback으로만 저장
 - 벤치 익스텐션은 ESM service worker (`"type": "module"`) — content script 는 classic
 - chrome.downloads + data URL 로 저장 (chrome.downloads 권한 + `~/Downloads/eeum-bench/`)
 - MV3 service worker 는 idle 로 죽음 — panel.js 의 `getPort()` lazy reconnect 패턴 유지
@@ -72,7 +75,3 @@ DB 사용 현황:
 - 새 파일 만들기보다 기존 파일 수정 우선
 - 주석 없는 게 기본. WHY 가 비자명할 때만 한 줄 (자세한 docstring 금지)
 - 결정 사항 따로 받기 전에 함부로 destructive operation 안 함
-
-## 관련 외부 위치
-
-- 전신 프로토타입: `../capstone/` — 단일 LLM 호출 버전. `/baseline` 의 원본 소스 (`api.js:buildSystemPrompt`)

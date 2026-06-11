@@ -40,7 +40,7 @@ export function buildCaseBuilder(ctx) {
       return;
     }
     snapshot = s;
-    snapInfo.textContent = `URL: ${s.url}\nstate_id: ${s.state_id}\ndom_hash: ${s.dom_hash}\nelements: ${s.elements?.length || 0}`;
+    snapInfo.textContent = `URL: ${s.url}\nstate_id: ${s.state_id}\nelements: ${s.elements?.length || 0}`;
     snapDisplay.classList.remove("hidden");
   }
 
@@ -81,7 +81,6 @@ export function buildCaseBuilder(ctx) {
       category: category.value,
       dom_snapshot: {
         elements: snapshot.elements || [],
-        dom_hash: snapshot.dom_hash,
         state_id: snapshot.state_id,
       },
       ground_truth: {

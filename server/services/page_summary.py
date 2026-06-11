@@ -1,6 +1,6 @@
 """페이지 단위 요약 — Qdrant 임베딩의 입력 텍스트를 만든다.
 
-`/dom/upload` 와 `/navigate` cold-start 양쪽에서 한 번씩 호출. 출력 텍스트가
+`/dom/state` 수집 경로에서 호출. 출력 텍스트가
 검색 친화적이어야 vector search 가 잘 동작하므로, 페이지의 주요 기능 + 사용자가
 검색할 만한 키워드/동의어를 담도록 prompt 에 명시한다.
 
@@ -9,6 +9,8 @@
 """
 from __future__ import annotations
 
+import re
+
 from openai import AsyncOpenAI
 
 from core.config import settings
@@ -16,6 +18,10 @@ from services import metrics
 
 
 _client: AsyncOpenAI | None = None
+_NOISE_NAME_RE = re.compile(
+    r"(광고|ad\b|sponsored|프로모션|promotion|배너|banner|닫기|close|더보기|more)",
+    re.IGNORECASE,
+)
 
 
 def _openai() -> AsyncOpenAI:
@@ -30,6 +36,12 @@ SYSTEM_PROMPT = """너는 웹페이지의 인터랙션 요소 목록을 받고, 
 되므로, 사용자가 자연어로 "~ 하고 싶어" 라고 말했을 때 매칭이 잘 되는 표현으로 써라.
 
 규칙:
+- 페이지 정체성 신호(title, active_navigation, headings, main_content)를 가장 신뢰하라.
+- active_navigation은 현재 선택된 메뉴/탭이다. 비활성 메뉴보다 강한 목적지 신호다.
+- available_actions는 이 페이지에서 다른 곳으로 이동하거나 조작할 수 있는 요소다.
+  비활성 전역 메뉴가 있다는 이유만으로 그 메뉴의 목적 페이지라고 요약하지 마라.
+- "현재 페이지가 무엇인지/도착하면 무엇을 볼 수 있는지"를 중심으로 쓰고,
+  "다른 페이지로 이동할 수 있다"는 내용은 보조적으로만 사용하라.
 - 한국어로만 작성. URL/영문 토큰은 의미 있을 때만 포함.
 - 페이지가 **단순하면 1~2줄로 짧게** (예: 로그인 폼, 빈 페이지, 단일 검색창).
 - 페이지가 **복잡하면 (여러 섹션, CTA 다수, 대시보드 등) 필요한 만큼 충분히 길게**
@@ -61,8 +73,30 @@ DESCRIBE_PROMPT = """너는 웹페이지의 인터랙션 요소 목록을 받고
 """
 
 
-def _format_elements(url: str, elements) -> str:
-    lines: list[str] = [f"URL: {url}"]
+def _identity_dict(page_identity) -> dict:
+    if page_identity is None:
+        return {}
+    if isinstance(page_identity, dict):
+        return page_identity
+    if hasattr(page_identity, "model_dump"):
+        return page_identity.model_dump()
+    return {
+        key: getattr(page_identity, key, None)
+        for key in ("title", "active_navigation", "headings", "main_content")
+    }
+
+
+def _format_elements(url: str, elements, page_identity=None) -> str:
+    identity = _identity_dict(page_identity)
+    lines: list[str] = [
+        f"URL: {url}",
+        "[page_identity]",
+        f"title: {identity.get('title') or ''}",
+        f"active_navigation: {identity.get('active_navigation') or []}",
+        f"headings: {identity.get('headings') or []}",
+        f"main_content: {identity.get('main_content') or []}",
+        "[available_actions]",
+    ]
     for e in elements[:80]:  # 너무 길면 자름 — 요약에 큰 영향 없음
         tag = getattr(e, "tag", "?") or "?"
         text = (getattr(e, "text", "") or "").strip().replace("\n", " ")[:80]
@@ -84,13 +118,97 @@ def _format_elements(url: str, elements) -> str:
     return "\n".join(lines)
 
 
-async def summarize(url: str, elements) -> str:
+def element_names(elements, limit: int = 80) -> list[str]:
+    """Return stable, short interactive names for candidate reranking."""
+    names: list[str] = []
+    seen: set[str] = set()
+    for element in elements:
+        locator = getattr(element, "semantic_locator", None) or {}
+        candidates = (
+            locator.get("accessible_name"),
+            getattr(element, "aria_label", None),
+            getattr(element, "text", None),
+            getattr(element, "placeholder", None),
+        )
+        for candidate in candidates:
+            name = " ".join(str(candidate or "").split()).strip()
+            if not name or len(name) > 60 or _NOISE_NAME_RE.search(name):
+                continue
+            key = name.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            names.append(name)
+            break
+        if len(names) >= limit:
+            break
+    return names
+
+
+def target_elements(elements, limit: int = 80) -> list[dict]:
+    """Preserve D2Snap-style interactive targets without storing the full DOM."""
+    targets: list[dict] = []
+    actionable = {"a", "button", "input", "select", "textarea", "form", "details", "summary"}
+    container_tags = {"body", "main", "section", "article", "nav", "header", "footer", "aside"}
+    for element in elements:
+        tag = (getattr(element, "tag", "") or "").lower()
+        locator = getattr(element, "semantic_locator", None) or {}
+        role = locator.get("role") or getattr(element, "role", None)
+        if tag not in actionable and role not in {"button", "link", "checkbox", "radio", "menuitem", "tab"}:
+            continue
+        xpath = getattr(element, "xpath", "") or ""
+        hierarchy = []
+        for segment in xpath.split("/")[1:-1]:
+            ancestor = re.sub(r"\[\d+\]$", "", segment).lower()
+            if ancestor in container_tags:
+                hierarchy.append(ancestor)
+        attrs = {
+            "id": getattr(element, "id", None),
+            "class": getattr(element, "class_name", None),
+            "href": getattr(element, "href", None),
+            "aria_label": getattr(element, "aria_label", None),
+            "role": role,
+            "title": locator.get("title"),
+            "alt": locator.get("alt"),
+            "placeholder": getattr(element, "placeholder", None),
+        }
+        targets.append(
+            {
+                "tag": tag,
+                "text": " ".join((getattr(element, "text", "") or "").split())[:120],
+                "xpath": xpath,
+                "hierarchy": hierarchy,
+                "attributes": {key: value for key, value in attrs.items() if value},
+                "semantic_locator": locator or None,
+            }
+        )
+        if len(targets) >= limit:
+            break
+    return targets
+
+
+def rerank_text(url: str, names: list[str], page_identity=None) -> str:
+    """Compact identity-first candidate text used after page retrieval."""
+    identity = _identity_dict(page_identity)
+    joined = " / ".join(names[:80])
+    return (
+        f"페이지 URL: {url}\n"
+        f"페이지 제목: {identity.get('title') or ''}\n"
+        f"현재 선택된 메뉴: {' / '.join(identity.get('active_navigation') or [])}\n"
+        f"주요 제목: {' / '.join(identity.get('headings') or [])}\n"
+        f"주요 콘텐츠: {' / '.join(identity.get('main_content') or [])}\n"
+        f"페이지에서 가능한 행동: {joined}"
+    )
+
+
+async def summarize(url: str, elements, page_identity=None) -> str:
     """페이지 요약 1회 LLM 호출. 실패 시 fallback (URL+가장 긴 텍스트 몇 개)."""
-    if not elements:
+    identity = _identity_dict(page_identity)
+    if not elements and not any(identity.values()):
         # 빈 페이지는 URL 자체만으로 임베딩
         return f"페이지: {url} (인터랙션 요소 없음)"
 
-    user_msg = _format_elements(url, elements)
+    user_msg = _format_elements(url, elements, page_identity)
     try:
         response = await _openai().chat.completions.create(
             model=settings.summary_model,
@@ -101,7 +219,7 @@ async def summarize(url: str, elements) -> str:
             temperature=0.0,
         )
     except Exception:
-        return _fallback_summary(url, elements)
+        return _fallback_summary(url, elements, page_identity)
 
     usage = getattr(response, "usage", None)
     if usage is not None:
@@ -111,11 +229,21 @@ async def summarize(url: str, elements) -> str:
         )
 
     text = (response.choices[0].message.content or "").strip()
-    return text or _fallback_summary(url, elements)
+    return text or _fallback_summary(url, elements, page_identity)
 
 
-def _fallback_summary(url: str, elements) -> str:
+def _fallback_summary(url: str, elements, page_identity=None) -> str:
+    identity = _identity_dict(page_identity)
     bag: list[str] = []
+    for value in (
+        identity.get("title"),
+        *(identity.get("active_navigation") or []),
+        *(identity.get("headings") or []),
+        *(identity.get("main_content") or []),
+    ):
+        text = " ".join(str(value or "").split()).strip()
+        if text and text not in bag:
+            bag.append(text)
     for e in elements[:30]:
         t = (getattr(e, "text", "") or "").strip()
         a = (getattr(e, "aria_label", "") or "").strip()

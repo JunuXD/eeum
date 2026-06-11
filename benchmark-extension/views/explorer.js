@@ -1,32 +1,30 @@
-// Explorer — 사용자가 페이지를 직접 돌아다니면 STATE_CHANGED → /dom/check + /dom/upload.
+// Explorer — 사용자가 페이지를 직접 돌아다니면 State와 transition을 분리 저장.
 // 상태 라인 + 최근 캡처 리스트 (시간 / edge 표시 / 호스트+경로 단축).
 const CAPTURE_LIST_LIMIT = 12;
 
 export function buildExplorer(ctx) {
-  const btn = document.getElementById("explore-toggle-btn");
+  const modeSelect = document.getElementById("explore-mode");
   const status = document.getElementById("explore-status");
   const listEl = document.getElementById("explore-captures");
 
   let captured = [];
   let edgesAdded = 0;
 
-  function render(on) {
-    btn.textContent = on ? "탐색 ON (DB 채우는 중)" : "탐색 OFF";
-    btn.style.background = on ? "var(--danger)" : "";
-    btn.style.color = on ? "#fff" : "";
+  function render(mode) {
+    modeSelect.value = mode;
     refreshStatus();
   }
 
   function refreshStatus() {
-    const on = btn.classList.contains("on");
-    if (!on) {
+    const mode = modeSelect.value;
+    if (mode === "off") {
       status.textContent = captured.length
         ? `(이전 세션) 페이지 ${captured.length} / 추적된 transition ${edgesAdded}`
         : "";
       status.className = "status-line";
       return;
     }
-    status.textContent = `🔴 자동 적재 중. 페이지 ${captured.length} / 추적된 transition ${edgesAdded}`;
+    status.textContent = `자동 적재 중. 페이지 ${captured.length} / 추적된 transition ${edgesAdded}`;
     status.className = "status-line warn";
   }
 
@@ -71,22 +69,20 @@ export function buildExplorer(ctx) {
     }
   }
 
-  btn.addEventListener("click", () => {
-    const on = !btn.classList.contains("on");
-    btn.classList.toggle("on", on);
-    if (on) {
+  modeSelect.addEventListener("change", () => {
+    const mode = modeSelect.value;
+    if (mode !== "off") {
       captured = [];
       edgesAdded = 0;
       listEl.innerHTML = "";
     }
-    ctx.send({ type: "BENCH_EXPLORE_TOGGLE", payload: { on } });
-    render(on);
+    ctx.send({ type: "BENCH_EXPLORE_MODE", payload: { mode } });
+    render(mode);
   });
 
   ctx.subscribe((msg) => {
     if (msg.type === "EXPLORE_STATE") {
-      btn.classList.toggle("on", !!msg.payload.on);
-      render(!!msg.payload.on);
+      render(msg.payload.mode || "off");
     } else if (msg.type === "EXPLORE_CAPTURED") {
       const item = { ...msg.payload, _ts: Date.now() };
       captured.push(item);

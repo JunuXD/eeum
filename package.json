@@ -1,0 +1,16 @@
+{
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:shared": "node scripts/build_shared.mjs",
+    "build": "npm run build:shared",
+    "check:generated": "npm run build:shared && git diff --exit-code -- extension/generated/shared.js benchmark-extension/generated/shared.js",
+    "crawler": "cd server && .venv/bin/python -m tools.crawler_service"
+  },
+  "dependencies": {
+    "dom-accessibility-api": "^0.7.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

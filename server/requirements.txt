@@ -13,4 +13,5 @@ python-dotenv==1.0.1
 # already-installed in CI. Pin loosely so we don't fight transitives.
 PyYAML==6.0.2
 playwright==1.48.0
+tldextract==5.1.2
 

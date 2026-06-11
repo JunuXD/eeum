@@ -19,7 +19,7 @@
   "content_scripts": [
     {
       "matches": ["<all_urls>"],
-      "js": ["config.js", "lib/dom_capture.js", "content.js"],
+      "js": ["config.js", "generated/shared.js", "lib/dom_capture.js", "content.js"],
       "run_at": "document_idle"
     }
   ],

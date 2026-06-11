@@ -6,15 +6,18 @@
 // ============================================================
 
 import "./config.js";
-import { saveCase, saveRun, saveSnapshot } from "./lib/storage.js";
+import { saveCase, saveRun } from "./lib/storage.js";
 import {
   callPlan,
   callBaseline,
   callJudge,
-  callDomCheck,
-  callDomUpload,
+  callDomState,
+  callDomTransition,
   callAdminStats,
   callAdminReset,
+  callCrawlerStatus,
+  callCrawlerStart,
+  callCrawlerStop,
 } from "./lib/api.js";
 
 const CFG = self.EEUM_BENCH_CONFIG;
@@ -55,10 +58,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return;
   }
   if (msg?.type === "BENCH_STATE_CHANGED") {
-    handleStateChanged(msg.payload).catch((err) =>
-      console.warn("[bench] state-changed", err)
-    );
-    sendResponse({ ok: true });
+    handleStateChanged(msg.payload)
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => {
+        console.warn("[bench] state-changed", err);
+        sendResponse({ ok: false, error: String(err.message || err) });
+      });
     return true;
   }
   // M2 — 새 탭 transition 보존. recordTrigger 시점에 source tab id 키로 저장.
@@ -68,7 +73,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       chrome.storage.local
         .set({
           [`${TRIGGER_KEY_PREFIX}${tabId}`]: {
-            xpath: msg.payload?.xpath || null,
+            trigger: msg.payload?.trigger || null,
             from_state_id: msg.payload?.from_state_id || null,
             ts: Date.now(),
           },
@@ -122,7 +127,7 @@ async function consumeTriggerForTab(tabId) {
   }
   if (chosenKey) chrome.storage.local.remove(chosenKey).catch(() => {});
   if (!chosen) return null;
-  return { xpath: chosen.xpath || null, from_state_id: chosen.from_state_id || null };
+  return { trigger: chosen.trigger || null, from_state_id: chosen.from_state_id || null };
 }
 
 // 탭 닫힐 때 잔여 trigger 정리 (TTL 로도 자연 만료되지만 즉시 청소).
@@ -131,31 +136,47 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 });
 
 async function handleStateChanged(payload) {
-  const { bench_explore } = await chrome.storage.local.get("bench_explore");
-  if (!bench_explore) return;
+  const { bench_explore_mode: mode = "off" } = await chrome.storage.local.get("bench_explore_mode");
+  if (mode !== "auto") return;
   try {
-    const check = await callDomCheck({
-      stateId: payload.state_id,
-      url: payload.url,
-      domHash: payload.dom_hash,
-    });
-    if (check.cache_miss) {
-      const uploaded = await callDomUpload(payload);
-      // edge 는 referrer_state_id 가 있을 때만 서버가 add_edge 호출 — 동일 조건으로 카운트.
-      // graph.add_edge 는 MERGE 라 동일 from→to 는 새로 만드는 게 아니라 trigger 만 갱신.
-      // 정확한 unique 새 edge 수는 /admin/stats 의 neo4j_edges 로 확인.
-      const edgeAdded = !!payload.referrer_state_id;
-      sendToPanel({
-        type: "EXPLORE_CAPTURED",
-        payload: {
-          url: payload.url,
-          stored: uploaded.stored,
-          edge_added: edgeAdded,
-          referrer_state_id: payload.referrer_state_id || null,
-          trigger_xpath: payload.trigger_xpath || null,
-        },
-      });
+    const trigger = payload.trigger;
+    const transitionPayload =
+      payload.referrer_state_id && trigger && payload.referrer_state_id !== payload.state_id
+        ? {
+            from_state_id: payload.referrer_state_id,
+            to_state_id: payload.state_id,
+            action_type: trigger.action_type,
+            trigger_key: trigger.trigger_key,
+            semantic_locator: trigger.semantic_locator,
+            xpath_fallback: trigger.xpath_fallback,
+            trigger_text: trigger.trigger_text,
+            action_value: trigger.action_value,
+          }
+        : null;
+    let edgeAdded = false;
+    if (transitionPayload) {
+      try {
+        edgeAdded = !!(await callDomTransition(transitionPayload)).stored;
+      } catch (_) {}
     }
+    const result = await callDomState({
+      url: payload.url,
+      elements: payload.elements,
+      page_identity: payload.page_identity || null,
+    });
+    const stateCreated = !!result.created;
+    if (transitionPayload && !edgeAdded) {
+      edgeAdded = !!(await callDomTransition(transitionPayload)).stored;
+    }
+    sendToPanel({
+      type: "EXPLORE_CAPTURED",
+      payload: {
+        url: payload.url,
+        stored: stateCreated ? 1 : 0,
+        edge_added: edgeAdded,
+        referrer_state_id: payload.referrer_state_id || null,
+      },
+    });
   } catch (err) {
     console.warn("[bench] dom upload failed", err);
   }
@@ -190,7 +211,7 @@ async function ensureContent(tabId, url) {
   try {
     await chrome.scripting.executeScript({
       target: { tabId },
-      files: ["config.js", "lib/dom_capture.js", "content.js"],
+      files: ["config.js", "generated/shared.js", "lib/dom_capture.js", "content.js"],
     });
     return true;
   } catch (err) {
@@ -252,16 +273,17 @@ async function handlePanelMessage(port, msg) {
         await runCases(port, msg.payload);
         break;
       }
-      case "BENCH_EXPLORE_TOGGLE": {
-        const next = !!msg.payload.on;
-        const { bench_explore: prev } = await chrome.storage.local.get(
-          "bench_explore"
+      case "BENCH_EXPLORE_MODE": {
+        const next = ["off", "auto"].includes(msg.payload.mode)
+          ? msg.payload.mode : "off";
+        const { bench_explore_mode: prev = "off" } = await chrome.storage.local.get(
+          "bench_explore_mode"
         );
-        await chrome.storage.local.set({ bench_explore: next });
-        port.postMessage({ type: "EXPLORE_STATE", payload: { on: next } });
+        await chrome.storage.local.set({ bench_explore_mode: next });
+        port.postMessage({ type: "EXPLORE_STATE", payload: { mode: next } });
         // OFF → ON 전환 시 활성 탭 새로고침. 새로 주입된 content.js 의 initial 캡처
         // 경로로 깨끗이 잡히도록. 기존 M3 의 in-place "explore-on" 캡처를 대체.
-        if (next && !prev) {
+        if (next !== "off" && prev === "off") {
           const tab = await activeTab();
           if (tab?.id != null) {
             chrome.tabs.reload(tab.id).catch(() => {});
@@ -270,8 +292,12 @@ async function handlePanelMessage(port, msg) {
         break;
       }
       case "BENCH_EXPLORE_STATE": {
-        const { bench_explore } = await chrome.storage.local.get("bench_explore");
-        port.postMessage({ type: "EXPLORE_STATE", payload: { on: !!bench_explore } });
+        const stored = await chrome.storage.local.get("bench_explore_mode");
+        const mode = stored.bench_explore_mode === "auto" ? "auto" : "off";
+        if (stored.bench_explore_mode !== mode) {
+          await chrome.storage.local.set({ bench_explore_mode: mode });
+        }
+        port.postMessage({ type: "EXPLORE_STATE", payload: { mode } });
         break;
       }
       case "BENCH_DB_STATS": {
@@ -294,6 +320,42 @@ async function handlePanelMessage(port, msg) {
           port.postMessage({
             type: "DB_RESET_RESULT",
             payload: { error: String(err.message || err) },
+          });
+        }
+        break;
+      }
+      case "BENCH_CRAWLER_STATUS": {
+        try {
+          const data = await callCrawlerStatus();
+          port.postMessage({ type: "CRAWLER_STATUS_RESULT", payload: data });
+        } catch (err) {
+          port.postMessage({
+            type: "CRAWLER_STATUS_RESULT",
+            payload: { state: "unavailable", last_error: String(err.message || err) },
+          });
+        }
+        break;
+      }
+      case "BENCH_CRAWLER_START": {
+        try {
+          const data = await callCrawlerStart(msg.payload || {});
+          port.postMessage({ type: "CRAWLER_STATUS_RESULT", payload: data });
+        } catch (err) {
+          port.postMessage({
+            type: "CRAWLER_STATUS_RESULT",
+            payload: { state: "unavailable", last_error: String(err.message || err) },
+          });
+        }
+        break;
+      }
+      case "BENCH_CRAWLER_STOP": {
+        try {
+          const data = await callCrawlerStop();
+          port.postMessage({ type: "CRAWLER_STATUS_RESULT", payload: data });
+        } catch (err) {
+          port.postMessage({
+            type: "CRAWLER_STATUS_RESULT",
+            payload: { state: "unavailable", last_error: String(err.message || err) },
           });
         }
         break;
@@ -385,15 +447,22 @@ async function runCases(port, payload) {
 }
 
 // `/navigate` 는 `{target_element, navigation_path, ...}` 구조라 judge / 실행 파이프라인
-// (`actions` 기대) 과 모양이 다르다. 첫 번째 hop 만 actions 로 채워서 둘 다에 흘려보냄.
+// (`actions` 기대) 과 모양이 다르다. 전체 경로와 최종 target click을 합친다.
 // `/plan` 계열은 이미 `{actions, explanation}` 구조라 그대로 통과.
 function adaptResponseForJudge(endpoint, data) {
   if (endpoint !== "/navigate") return data;
   const path = Array.isArray(data?.navigation_path) ? data.navigation_path : [];
-  const firstHop = path.length > 0 ? [path[0]] : [];
+  const target = data?.target_element;
+  const finalClick = target && (target.xpath || target.semantic_locator)
+    ? [{
+        type: "click",
+        xpath: target.xpath || "",
+        semantic_locator: target.semantic_locator || null,
+      }]
+    : [];
   return {
     ...data,
-    actions: firstHop,
+    actions: [...path, ...finalClick],
     explanation: data?.reasoning || data?.notice || "",
     needs_more_elements: false,
     _navigation_path_full: path,
@@ -412,12 +481,12 @@ async function runSingleCase(c, mode, runJudge, eeumEndpoint = "/plan") {
 
   // 2) 현재 DOM 스냅샷 (drift 비교)
   const liveSnap = await snapshotTab(tab);
-  const stale =
-    !liveSnap || liveSnap.dom_hash !== c.dom_snapshot?.dom_hash;
+  const stale = !liveSnap || liveSnap.url !== c.url;
 
   // 3) 시스템 응답 요청
   const reqBody = {
     query: c.query,
+    currentStateId: liveSnap?.state_id || c.dom_snapshot?.state_id || null,
     currentUrl: liveSnap?.url || c.url,
     currentElements: liveSnap?.elements || c.dom_snapshot?.elements || [],
   };

@@ -71,7 +71,7 @@
       case "ACTION_ERROR":
         removeById("thinking-msg");
         if (msg.payload.stepIndex >= 0) markStepError(msg.payload.stepIndex);
-        appendErrorMessage(`오류: ${msg.payload.error}`);
+        appendErrorMessage(msg.payload.error);
         setStatus("error", "오류 발생");
         setRunning(false);
         hideProgress();
@@ -311,7 +311,7 @@
       hideProgress();
       return;
     }
-    for (const m of messages) renderHistoryMessage(m.role, m.content);
+    for (const m of messages) renderHistoryMessage(m.role, userFacingHistoryContent(m.role, m.content));
     hideProgress();
     scrollToBottom();
   }
@@ -344,6 +344,24 @@
       default:
         appendMessage("assistant", content);
     }
+  }
+
+  function userFacingHistoryContent(role, content) {
+    const text = String(content || "");
+    if (role === "action") {
+      return text
+        .replace(/요소 클릭\s*\([^)]*\)/g, "화면의 항목 클릭")
+        .replace(/요소 강조\s*\([^)]*\)/g, "요청한 항목 표시")
+        .replace(/스크롤\s*\([^)]*\)/g, "스크롤")
+        .replace(/https?:\/\/([^\s/]+)[^\s]*/g, "$1 페이지");
+    }
+    if (role === "error" && /후보|동점|매칭|xpath|semantic|content script|응답 없음/i.test(text)) {
+      return "요청한 항목을 정확히 찾지 못했습니다. 페이지를 확인한 뒤 다시 요청해주세요.";
+    }
+    if (/fallback|후보|qdrant|neo4j|graph|state_id|xpath|semantic locator|rerank/i.test(text)) {
+      return "요청하신 작업을 진행할 준비가 되었습니다.";
+    }
+    return role === "error" ? text.replace(/^오류:\s*/, "") : text;
   }
 
   function truncate(text, max) {
@@ -466,21 +484,7 @@
   }
 
   function appendErrorMessage(text) {
-    const el = appendMessage("error", text);
-    const btn = document.createElement("button");
-    btn.className = "error-copy-btn";
-    btn.type = "button";
-    btn.textContent = "오류 복사";
-    btn.addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText(text);
-        btn.textContent = "복사됨";
-      } catch {
-        btn.textContent = "복사 실패";
-      }
-    });
-    el.appendChild(btn);
-    return el;
+    return appendMessage("error", text);
   }
 
   function appendActionMessage(label, desc, id) {
@@ -590,8 +594,14 @@
   // ── 액션 설명 ──────────────────────────────────────────────
   function describeAction(action) {
     switch (action.type) {
-      case "navigate":  return `${action.url} 로 이동`;
-      case "click":     return `요소 클릭 (${action.xpath})`;
+      case "navigate": {
+        try {
+          return `${new URL(action.url).hostname} 페이지로 이동`;
+        } catch {
+          return "요청한 페이지로 이동";
+        }
+      }
+      case "click":     return "화면의 항목 클릭";
       case "click_text":return `"${action.text}" 클릭`;
       case "type":
         const v = (action.value ?? "").length > 20
@@ -599,10 +609,17 @@
           : action.value;
         return `"${v}" 입력`;
       case "select":    return `"${action.value}" 선택`;
-      case "scroll":    return `${action.direction === "down" ? "아래로" : "위로"} 스크롤 (${action.amount}px)`;
-      case "highlight": return `요소 강조 (${action.xpath})`;
-      case "wait":      return `${action.ms}ms 대기`;
+      case "scroll":    return `${action.direction === "down" ? "아래로" : "위로"} 스크롤`;
+      case "highlight": return "요청한 항목 표시";
+      case "wait":      return "페이지 응답 대기";
       case "wait_for_user": return "사용자 확인 대기";
+      case "await_click":
+      case "await_click_text":
+        return action.instruction || "강조된 항목을 클릭해주세요.";
+      case "await_type":
+        return `'${action.value}' 입력 대기`;
+      case "await_select":
+        return `'${action.value}' 선택 대기`;
       default: return action.type;
     }
   }

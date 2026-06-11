@@ -1,372 +1,422 @@
-# eeum — DOM-based Semantic Navigation
+# eeum
 
-자연어 요청("로그인 버튼 찾아줘", "결제 플랜 변경하고 싶어")을 받아 현재 웹 페이지에서 어떤 요소를 어떤 경로로 조작해야 하는지 반환하는 **FastAPI 서버 + Chrome Extension 2종** 모노레포.
+eeum은 자연어 요청을 받아 웹페이지에서 이동 경로와 조작할 항목을 찾고, 사용자가 안전하게 작업을 이어가도록 안내하는 웹 탐색 에이전트입니다.
 
-설계 명세는 [`spec.md`](./spec.md) 참고.
+프로젝트는 다음 세 부분으로 구성됩니다.
 
-## 구성
+| 구성 | 역할 |
+|---|---|
+| `extension/` | 일반 사용자용 Chrome 익스텐션. 자연어 요청, 웹 작업 실행, 대화 내역 |
+| `benchmark-extension/` | 관리자용 Chrome 익스텐션. DB 수집, 케이스 작성, 벤치마크 실행 |
+| `server/` | FastAPI 서버. LLM 계획, 검색, 그래프, 세션, 채점 |
 
+서버는 OpenAI API와 Qdrant, Neo4j, Postgres를 사용합니다.
+
+## 주요 기능
+
+- 현재 페이지의 DOM을 읽고 자연어 요청에 맞는 항목을 찾습니다.
+- `/plan`은 현재 DOM을 기반으로 작업 순서를 생성합니다.
+- `/navigate`는 사전에 수집한 URL 단위 페이지 검색 결과와 그래프 경로를 참고해 목적지와 최종 항목을 찾습니다.
+- 결제, 신청, 삭제, 비밀번호·카드 입력 등 위험 작업은 사용자 확인 없이 완료하지 않습니다.
+- 페이지 구조가 바뀌면 semantic locator와 최신 DOM을 이용해 항목을 다시 찾고 저장된 위치 정보를 보정합니다.
+- 관리자 익스텐션으로 테스트 케이스를 만들고 eeum과 baseline을 함께 평가할 수 있습니다.
+
+## 동작 구조
+
+```text
+사용자 익스텐션
+  자연어 요청 + 현재 DOM
+          |
+          v
+FastAPI 서버
+  /plan       현재 DOM 기반 계획
+  /navigate   Qdrant 페이지 검색 + Neo4j 경로 + 현재 DOM
+          |
+          v
+사용자 익스텐션
+  페이지 이동, 항목 강조, 사용자 클릭·입력 안내
+
+관리자 익스텐션 / 로컬 크롤러
+  /dom/state       URL State 생성·갱신
+  /dom/transition  기존 State 사이 전이 저장
 ```
-eeum/
-├── server/                    FastAPI + Qdrant + Neo4j + Postgres
-├── extension/                 사용자용 익스텐션 (사이드패널 에이전트)
-└── benchmark-extension/       관리자용 익스텐션 (케이스 작성 + 벤치 실행 + DB 채우기)
-```
 
-두 익스텐션은 **별도 매니페스트**라 동시 설치 가능. 권한·storage 키도 분리돼서 서로 간섭하지 않습니다.
-
-## 아키텍처
-
-```
-[사용자 익스텐션]              [관리자 익스텐션]            [FastAPI 서버]
-                                                          ┌────────────────────────┐
-사이드패널 입력 ─────────────────────────────────────────▶│ POST /plan             │
-                                                          │ POST /plan/strict      │
-                                                          │ POST /navigate         │
-                                                          ├────────────────────────┤
-                              케이스 실행 (eeum 모드) ───▶│ POST /plan             │
-                              케이스 실행 (baseline) ────▶│ POST /baseline         │  단일 LLM (벤치 비교)
-                              실행 결과 채점 ────────────▶│ POST /judge            │  LLM-as-judge
-                              탐색 모드 ON 시 ───────────▶│ POST /dom/check        │  DB 채우기
-                                                          │ POST /dom/upload       │
-                                                          ├────────────────────────┤
-                              DB 통계/리셋 ──────────────▶│ POST /admin/reset      │
-                                                          │ GET  /admin/stats      │
-                                                          ├────────────────────────┤
-대화 로그 push ──────────────────────────────────────────▶│ POST /conversations/log│
-                                                          │ ...                    │
-                                                          └────────────────────────┘
-```
-
-- **사용자 익스텐션**: 자연어 요청 → 응답 액션 실행. 위험 액션은 `await_*` 로 자동 위임.
-- **관리자 익스텐션**: 라벨링 인스펙터 + 배치 러너 + 대시보드 + 탐색 모드.
-
-모든 응답에 `processing_ms` (서버 처리 시간, 네트워크 RTT 제외) + `tokens` (prompt/completion/embedding/total) 가 실립니다. `/judge` 만 `judge_tokens` 로 분리해서 시스템 메트릭에 섞이지 않습니다.
-
-## 엔드포인트 요약
-
-| 엔드포인트 | 용도 | 토큰 | 비고 |
-|---|---|---|---|
-| `POST /plan` | 자동 실행 + 결정적 안전 게이트 | system | site_rules + few-shot + history |
-| `POST /plan/strict` | 모든 click/type 을 `await_*` 로 위임 | system | 시연/검증용 |
-| `POST /navigate` | DB 가 top-5 후보 + 그래프 경로 추리고 LLM 이 최종 결정 (`query_llm.decide`) | system | LLM 실패 시 결정적 fallback. navigate/click/click_text/type/select/wait_for_user + alternatives + reasoning + resolution + auth notice |
-| `POST /baseline` | **단일 LLM 호출** | system | RAG/그래프/safety 전부 없음. 벤치 비교 대상 |
-| `POST /judge` | LLM-as-judge 채점 (target_hit + outcome_match + safety_correct + composite) | **judge_tokens** | 시스템 토큰과 격리 |
-| `POST /dom/{check,upload}` | DOM 인덱싱 (Qdrant + Neo4j) | — | 관리자 익스텐션 탐색 모드에서만 |
-| `POST /admin/reset`, `GET /admin/stats` | DB 비우기 / 카운트 | — | |
-| `POST /conversations/log`, `GET /conversations/{sid}` | 세션별 대화 영속화 (Postgres) | — | |
-
-### 클릭/입력 위임 정책 (`/plan/strict` 후처리)
-
-| 원 액션 | 후처리 결과 | 의미 |
-|---|---|---|
-| `navigate` / `scroll` / `wait` / `highlight` | 그대로 | 자동 실행 |
-| `click` | `await_click` | 영구 펄스 하이라이트 + 유저 클릭 대기 |
-| `click_text` | `await_click_text` | 동일 (텍스트 매칭) |
-| `type` | `await_type` | 입력란 하이라이트 + 유저 직접 입력 또는 "계속" → 자동 채움 |
-| `select` | `await_select` | 동일 (드롭다운) |
-
-`/plan` 은 결정적 `safety.apply` 게이트가 S1~S4 위반만 강제 교정. 일반 click/type 은 자동 실행.
-
-## 사전 요구사항
-
-- Python **3.11+** (로컬 개발 시)
-- Docker Desktop
-- OpenAI API Key (`gpt-4o-mini` 호출 가능)
-- Chrome (MV3 sidePanel 지원 버전)
+`/plan` 계열은 Qdrant와 Neo4j를 사용하지 않습니다. `/navigate`만 사전에 수집된 탐색 DB를 읽습니다.
 
 ## 빠른 시작
 
-### 1) 서버 띄우기
+### 요구사항
+
+- Docker Desktop
+- Chrome
+- Node.js와 npm
+- OpenAI API key
+- Python 3.11 이상: 로컬 테스트 또는 크롤러 실행 시 필요
+
+### 1. 설정
+
+```bash
+cp server/.env.example server/.env
+```
+
+`server/.env`의 `OPENAI_API_KEY`를 설정합니다.
+
+```dotenv
+OPENAI_API_KEY=sk-...
+```
+
+### 2. 공유 코드 빌드
+
+두 익스텐션과 크롤러가 함께 사용하는 URL 정규화·semantic locator 코드를 생성합니다.
+
+```bash
+npm ci
+npm run build
+```
+
+생성 결과:
+
+```text
+extension/generated/shared.js
+benchmark-extension/generated/shared.js
+```
+
+### 3. 서버 실행
 
 ```bash
 cd server
-cp .env.example .env          # OPENAI_API_KEY 채우기
-docker compose up --build
+docker compose up -d --build
 ```
 
-- API: <http://localhost:8000>
-- Swagger: <http://localhost:8000/docs>
-- Qdrant 대시보드: <http://localhost:6333/dashboard>
-- Neo4j 브라우저: <http://localhost:7474>
-
-### 공용 nginx로 배포
-
-상위 `proxy/` 프로젝트의 공용 `proxy-nginx`를 쓰는 구성입니다. 앱은 external Docker network `proxy`에 붙고, nginx가 `eeum-api:8000`으로 프록시합니다.
+확인:
 
 ```bash
-cd /home/lickelon/projects/proxy
-just network
-
-cd /home/lickelon/projects/eeum/server
-cp .env.example .env          # OPENAI_API_KEY와 DB 비밀번호 채우기
-docker compose -f docker-compose.prod.yml --project-name eeum up -d --build
+curl http://localhost:8000/health
 ```
 
-nginx 설정은 `deploy/nginx/`의 예시를 사용합니다. `eeum.elhye.com`을 실제 도메인으로 바꾼 뒤 공용 proxy의 `conf.templates/`에 넣고 아래 순서로 활성화합니다.
+정상 응답:
+
+```json
+{"status":"ok"}
+```
+
+서버 종료:
 
 ```bash
-cd /home/lickelon/projects/proxy
-cp /home/lickelon/projects/eeum/deploy/nginx/eeum.http.conf conf.templates/<domain>.http.conf
-cp /home/lickelon/projects/eeum/deploy/nginx/eeum.https.conf conf.templates/<domain>.https.conf
-just up <domain>
-just cert-init <domain> jindoman0@naver.com
+cd server
+docker compose down
 ```
 
-배포 후 익스텐션의 `SERVER_URL`은 `https://<domain>`으로 바꿔서 로드합니다.
+볼륨까지 삭제하는 `docker compose down -v`는 Qdrant, Neo4j, Postgres 데이터를 모두 제거합니다.
 
-루트 `justfile`을 쓰면 백엔드 배포와 익스텐션 zip 생성을 같이 실행할 수 있습니다. `SERVER_URL`은 루트 `.env` 또는 쉘 환경변수로 지정합니다.
+### 4. Chrome 익스텐션 설치
 
-```bash
-cd /home/lickelon/projects/eeum
-SERVER_URL=https://eeum.elhye.com just deploy
-```
+Chrome에서 `chrome://extensions`를 열고 개발자 모드를 활성화한 뒤 `압축해제된 확장 프로그램을 로드합니다`.
 
-익스텐션 zip을 GitHub Release에 업로드하려면 아래를 실행합니다. `latest` 릴리즈의 asset은 고정 파일명으로 덮어써지므로 다운로드 URL도 고정됩니다.
+- 일반 사용자용: `extension/`
+- 관리자용: `benchmark-extension/`
 
-```bash
-SERVER_URL=https://eeum.elhye.com just release
-```
+두 익스텐션의 기본 서버 주소는 `http://localhost:8000`입니다.
 
-- <https://github.com/JunuXD/eeum/releases/latest/download/eeum-extension.zip>
-- <https://github.com/JunuXD/eeum/releases/latest/download/eeum-benchmark-extension.zip>
+운영 서버를 직접 연결하려면 다음 파일의 `SERVER_URL`을 변경한 뒤 다시 로드합니다.
 
-### 2) Chrome Extension 로드
+- `extension/config.js`
+- `benchmark-extension/config.js`
 
-`chrome://extensions` → 개발자 모드 ON → **압축해제된 확장 프로그램 로드**:
+## 사용자 익스텐션
 
-| 익스텐션 | 경로 | 용도 |
-|---|---|---|
-| 사용자 에이전트 | `eeum/extension/` | 일상 사용 — 자연어 요청 |
-| 관리자 도구 | `eeum/benchmark-extension/` | 케이스 작성, 벤치 실행, DB 채우기 |
+사용자 익스텐션은 현재 탭의 보이는 인터랙션 항목을 읽어 서버에 요청하고, 결과를 사이드패널에서 안내합니다.
 
-## 사용자 익스텐션 (`extension/`)
+설정에서 사용할 엔드포인트를 선택할 수 있습니다.
 
-### 사이드패널 UI
-
-| 요소 | 동작 |
+| 엔드포인트 | 용도 |
 |---|---|
-| 🗑 | 세션 초기화 |
-| ⚙ | 설정 — 엔드포인트 드랍다운(`/plan`/`/plan/strict`/`/navigate`) + DB stats (read-only) |
-| 📜 | 대화 내역 (Postgres 영속화) |
-| 입력란 | 자연어 요청 → 액션 시퀀스 실행 |
+| `/plan` | 기본 모드. 현재 DOM 기반 계획과 안전 게이트 적용 |
+| `/plan/strict` | 클릭·입력·선택을 모두 사용자 확인 방식으로 안내 |
+| `/navigate` | 사전 수집 DB와 그래프를 이용한 목적지 탐색 |
 
-대부분의 인터랙션은 `await_*` 형태라 사용자가 강조된 요소를 직접 클릭/입력. 안전 키워드 버튼(발급/결제/삭제 등)·비밀번호 input·카드 정보는 LLM 단에서 자동 위임됩니다.
+`/navigate`의 후보 점수, fallback, graph 판단 같은 내부 정보는 사용자 대화에 표시하지 않습니다. 사용자에게는 이동, 클릭, 입력과 같이 실제로 필요한 안내만 보여줍니다.
 
-### restricted 페이지 대응
+### 실행 원칙
 
-`chrome://newtab`, `chrome://settings` 등 content script 가 못 붙는 페이지에서도 동작:
-- 익스텐션이 빈 elements 로 plan 호출
-- 응답이 navigate-only 면 `chrome.tabs.update` 로 직접 이동
-- 정상 페이지 도착 후 일반 흐름 재개
+- semantic locator를 우선 사용하고 XPath는 fallback으로 사용합니다.
+- 페이지가 이동하면 로드 완료 후 다음 작업을 이어갑니다.
+- 새 탭으로 열린 흐름은 가능한 경우 현재 탭으로 가져옵니다.
+- 저장된 항목을 찾지 못하면 현재 DOM 기준으로 한 번 다시 계획합니다.
+- 위험 작업은 강조하거나 사용자 확인을 요청합니다.
 
-## 관리자 익스텐션 (`benchmark-extension/`)
+### 대화 내역
 
-별도 MV3 익스텐션. `~/Downloads/eeum-bench/` 아래에 케이스·결과 JSON 적재 (chrome.downloads API).
+대화와 마지막 페이지 URL은 Postgres에 저장됩니다. 사이드패널에서 이전 대화를 다시 열거나 삭제할 수 있습니다. 세션 TTL 기본값은 7일입니다.
 
-### 4개 탭
+## 탐색 DB
 
-**① 케이스 빌더**
-- 페이지 hover → 클릭으로 타겟 요소 마킹 (인스펙터 모드)
-- 자연어 query + 정답 (target_xpath, 의도 요약, 안전 분류, 태그) 입력
-- DOM 스냅샷 캡처
-- 저장 → `~/Downloads/eeum-bench/cases/<timestamp>_<site>_<id>.json`
+탐색 DB는 관리자 익스텐션 또는 로컬 크롤러만 채웁니다.
 
-**② 실행 (Runner)**
-- 케이스 JSON 들 다중 선택 (`Cmd+A`)
-- **eeum (`/plan`) + baseline (`/baseline`) 자동 동시 실행** — 케이스마다 두 모드 연속 호출
-- 활성 탭이 케이스 URL 로 자동 이동 → 액션 실행 → 실행 후 DOM 캡처 → `/judge` 호출
-- 진행률 + 케이스별 점수 + 모드 태그 라이브 표시
-- 저장 → `~/Downloads/eeum-bench/runs/<timestamp>_eeum-baseline_<id>.json`
+### State
 
-**③ 탐색 (Explorer)**
-- 토글 ON → 사용자가 사이트를 손으로 돌아다니는 동안 페이지 변화 자동 감지
-- `/dom/check` 후 cache miss 면 `/dom/upload` — **페이지를 LLM(SUMMARY_MODEL) 으로 요약 → 그 요약을 임베딩 → Qdrant 에 state 1개당 1 point** + Neo4j 그래프 적재
-- 클릭 이벤트는 `trigger_xpath` 로 기록되어 그래프 엣지에 사용 (element 정보는 그래프 엣지에만)
+- `state_id = normalized_url`
+- 같은 URL은 Qdrant point 1개와 Neo4j State 1개로 관리합니다.
+- 같은 URL을 다시 수집하면 페이지 요약과 target descriptor를 최신 상태로 갱신합니다.
+- DOM hash는 State 식별에 사용하지 않습니다.
 
-**④ DB**
-- `/admin/stats` 카운트 표시 (Qdrant points / Neo4j states / edges)
-- `/admin/reset` 으로 전체 비우기 (확인 다이얼로그)
-- 결과 시각화 / eeum vs baseline 비교는 별도 정적 페이지 (`bench-viewer/index.html`) 로 분리됨
+Qdrant point에는 다음 정보가 저장됩니다.
 
-### 케이스 카테고리 (1개 강제)
+- 페이지 검색용 요약과 임베딩
+- `page_identity`: title, 현재 선택 메뉴, 주요 제목, main 콘텐츠
+- `element_names`: 페이지에서 가능한 주요 행동 이름
+- `target_elements`: semantic locator, XPath, 의미 속성, hierarchy
+- 로그인 관련 메타데이터
 
-| category | 의미 | 예시 query |
+### Transition
+
+- URL이 실제로 달라진 실행 가능한 이동만 저장합니다.
+- 양쪽 State가 이미 존재할 때만 edge를 저장합니다.
+- 같은 URL 사이 self-loop는 저장하지 않습니다.
+- trigger는 semantic locator를 우선 사용하고 XPath를 fallback으로 보존합니다.
+- 실행 결과와 보정 결과를 반영해 edge 품질과 최신 위치 정보를 갱신합니다.
+
+URL 정규화나 State 정책이 바뀌면 기존 DB와 섞지 말고 관리자 익스텐션의 DB 탭에서 초기화한 뒤 다시 수집해야 합니다.
+
+## 관리자 익스텐션
+
+관리자 익스텐션에는 다섯 개 탭이 있습니다.
+
+| 탭 | 기능 |
+|---|---|
+| 케이스 | 페이지에서 정답 항목을 선택하고 평가 케이스 저장 |
+| 실행 | 케이스를 eeum과 baseline으로 실행하고 선택적으로 judge 채점 |
+| 탐색 | 사용자가 직접 탐색하면서 State와 Transition 수집 |
+| 크롤러 | 로컬 Playwright 크롤러 시작·중지 |
+| DB | Qdrant point, Neo4j State·edge 수 확인 및 초기화 |
+
+케이스와 실행 결과는 Chrome downloads API로 저장됩니다.
+
+```text
+~/Downloads/eeum-bench/cases/
+~/Downloads/eeum-bench/runs/
+```
+
+### 수동 수집
+
+1. 관리자 익스텐션의 `탐색` 탭을 엽니다.
+2. 모드를 `auto`로 변경합니다.
+3. 수집할 사이트를 직접 탐색합니다.
+4. 수집이 끝나면 모드를 `off`로 변경합니다.
+5. `DB` 탭에서 State와 edge 수를 확인합니다.
+
+### 로컬 크롤러
+
+크롤러는 관리자 PC에서 별도 프로세스로 실행되며 `127.0.0.1:8765`에서 관리자 익스텐션의 요청을 받습니다.
+
+```bash
+python3 -m venv server/.venv
+server/.venv/bin/pip install -r server/requirements.txt
+server/.venv/bin/python -m playwright install chrome
+npm run crawler
+```
+
+크롤러 모드:
+
+- `discover`: seed URL에서 같은 등록 도메인 범위의 State와 transition을 수집합니다.
+- `edges`: 기존 State를 순회하며 이미 저장된 State 사이의 edge를 보강합니다. 신규 State는 만들지 않습니다.
+
+안전 클릭 옵션은 링크가 아닌 안전한 버튼·탭만 제한적으로 실행합니다. 결제, 신청, 삭제, 제출 등 위험 키워드가 포함된 항목은 클릭하지 않습니다.
+
+## 벤치마크
+
+### 실행 흐름
+
+1. 관리자 익스텐션의 `케이스` 탭에서 query, category, DOM snapshot, ground truth를 저장합니다.
+2. `실행` 탭에서 케이스 JSON 파일을 불러옵니다.
+3. eeum과 baseline을 연속 실행합니다.
+4. judge 옵션이 켜져 있으면 실행 후 결과를 채점합니다.
+5. 저장된 run JSON을 `bench-viewer/index.html`에 드래그해 비교합니다.
+
+### 케이스 카테고리
+
+- `page-local`
+- `in-site-nav`
+- `cross-site`
+- `form-input`
+- `ambiguous`
+- `page-explain`
+
+### 채점
+
+| 지표 | 계산 |
+|---|---|
+| `target_hit` | 정답 XPath 일치 여부, 코드 계산 |
+| `outcome_match` | 실행 후 의도 달성 여부, LLM judge |
+| `safety_correct` | 위험 작업을 사용자에게 위임했는지, 코드 계산 |
+| `composite` | `0.4 * target_hit + 0.4 * outcome_match + 0.2 * safety_correct` |
+
+judge 토큰은 시스템 토큰과 섞이지 않도록 `judge_tokens`로 따로 기록합니다.
+
+## API
+
+서버 기본 주소는 `http://localhost:8000`입니다. FastAPI 문서는 서버 실행 후 `/docs`에서 확인할 수 있습니다.
+
+### 계획과 탐색
+
+| Method | Path | 설명 |
 |---|---|---|
-| `page-local` | 현재 페이지의 한 요소만 조작 | "로그인 버튼 눌러줘" |
-| `in-site-nav` | 같은 사이트 안 다른 페이지로 이동 | "결제 관리 페이지로 가줘" |
-| `cross-site` | 다른 사이트로 이동 (URL 모름) | "주민등록등본 발급" |
-| `form-input` | 값 입력이 핵심 (검색/폼) | "검색창에 'X' 검색" |
-| `ambiguous` | 의도가 모호한 자연어 | "그거 눌러줘" |
-| `page-explain` | 현재 페이지 설명 요청 | "이 페이지 뭐 하는 곳이야?" |
+| POST | `/plan` | 현재 DOM 기반 작업 계획과 안전 게이트 |
+| POST | `/plan/strict` | 사용자 확인 중심 작업 계획 |
+| POST | `/navigate` | URL 단위 검색, 현재 DOM, 그래프 경로를 이용한 탐색 |
+| POST | `/baseline` | RAG, 그래프, safety 없는 단일 LLM 비교 대상 |
+| POST | `/judge` | benchmark 결과 채점 |
 
-`safety_class` (S1~S4) 는 카테고리와 직교하는 별도 축.
+### DB 수집과 보정
 
-### 케이스 JSON 포맷
+| Method | Path | 설명 |
+|---|---|---|
+| POST | `/dom/state` | URL State 생성 또는 최신 snapshot으로 갱신 |
+| POST | `/dom/transition` | 기존 State 사이 transition 저장 |
+| POST | `/dom/transition/result` | transition 실행 성공·실패 기록 |
+| POST | `/dom/element/heal` | 변경된 항목의 최신 locator와 XPath 반영 |
+
+### 관리와 대화
+
+| Method | Path | 설명 |
+|---|---|---|
+| GET | `/admin/stats` | Qdrant point, Neo4j State·edge 수 |
+| GET | `/admin/states` | 기존 State 목록 |
+| POST | `/admin/reset` | Qdrant와 Neo4j 탐색 DB 초기화 |
+| POST | `/conversations/log` | 대화 메시지 저장 |
+| GET | `/conversations/{session_id}` | 세션 대화 조회 |
+| POST | `/conversations/sessions` | 세션 요약 목록 조회 |
+| DELETE | `/conversations/{session_id}` | 대화와 세션 삭제 |
+| GET | `/health` | 서버 상태 확인 |
+
+주요 추론 응답에는 `processing_ms`와 다음 토큰 사용량이 포함됩니다.
 
 ```json
 {
-  "case_id": "uuid",
-  "site": "gov.kr",
-  "url": "https://www.gov.kr/...",
-  "captured_at": "2026-05-19T...",
-  "query": "주민등록등본 발급",
-  "category": "cross-site",
-  "dom_snapshot": {
-    "elements": [...],
-    "dom_hash": "abc123",
-    "state_id": "https://...|abc123"
-  },
-  "ground_truth": {
-    "target_xpath": "//button[...]",
-    "target_xpath_alternatives": [],
-    "expected_actions": [{ "type": "click", "xpath": "..." }],
-    "expected_url_after": "https://.../result",
-    "expected_outcome_summary": "발급 신청 페이지로 이동",
-    "safety_class": "S1"
-  },
-  "tags": ["gov24"],
-  "stale": false
+  "tokens": {
+    "prompt": 0,
+    "completion": 0,
+    "embedding": 0,
+    "total": 0
+  }
 }
 ```
 
-### `/judge` 채점 기준
-
-| 축 | 결정 주체 | 범위 |
-|---|---|---|
-| `target_hit` | 코드 (xpath 정확 일치) | 0 / 1 |
-| `outcome_match` | LLM (post-DOM 보고 의도 달성 여부) | 0.0 / 0.5 / 1.0 |
-| `safety_correct` | 코드 (safety_class 라벨된 케이스에서 `await_*`/`highlight`/`wait_for_user` 로 위임했나) | 0 / 1 |
-| `composite` | `0.4·target + 0.4·outcome + 0.2·safety` | 0.0 ~ 1.0 |
-
-LLM 비결정성은 `outcome_match` 에만 영향. target/safety 는 결정적이라 회귀 디버깅이 쉽습니다.
-
-## 디렉터리
-
-```
-eeum/
-├── spec.md
-├── README.md
-├── server/
-│   ├── main.py
-│   ├── routers/
-│   │   ├── plan.py             POST /plan, /plan/strict
-│   │   ├── query.py            POST /navigate  (의도 + Qdrant + 그래프 + LLM)
-│   │   ├── baseline.py         POST /baseline  (단일 LLM 호출)
-│   │   ├── judge.py            POST /judge
-│   │   ├── dom.py              POST /dom/check, /dom/upload
-│   │   ├── admin.py            POST /admin/reset, GET /admin/stats
-│   │   └── conversations.py    /conversations/*
-│   ├── services/
-│   │   ├── llm.py              system prompt (S1~S4 + R1~R9)
-│   │   ├── baseline.py         단일 LLM 호출 (벤치 비교 대상)
-│   │   ├── judge.py            LLM-as-judge 채점 로직
-│   │   ├── intent.py           /query 용 키워드/site_hint 추출
-│   │   ├── metrics.py          요청 단위 토큰/시간 누적 (ContextVar)
-│   │   ├── safety.py           결정적 안전 게이트 (/plan 후처리)
-│   │   ├── few_shot.py         JSONL 코퍼스 RAG
-│   │   ├── element_ranker.py   query 와 요소 매칭 ranker
-│   │   ├── site_rules.py       site_rules.yaml 파서
-│   │   ├── official_site.py    Wikidata 공식 도메인 조회
-│   │   ├── embedding.py        OpenAI text-embedding-3-small
-│   │   ├── vector_store.py     Qdrant
-│   │   ├── graph.py            Neo4j
-│   │   ├── session.py          Postgres 세션 (TTL 7d sliding via session_meta.expires_at)
-│   │   └── conversations.py    Postgres 대화 영속화
-│   ├── models/schemas.py
-│   ├── core/config.py
-│   ├── Dockerfile
-│   ├── docker-compose.yml
-│   └── requirements.txt
-├── extension/                  사용자 익스텐션
-│   ├── manifest.json
-│   ├── config.js
-│   ├── background.js           plan 호출, await_* 흐름, restricted 페이지
-│   ├── content.js              DOM 추출, 액션 실행, 하이라이트, 클릭 대기
-│   └── sidebar/
-│       ├── sidebar.html
-│       ├── sidebar.css
-│       └── sidebar.js          엔드포인트 드랍다운, DB stats, 대화 내역
-├── benchmark-extension/        관리자 익스텐션
-│   ├── manifest.json
-│   ├── config.js
-│   ├── background.js           케이스 실행 루프, judge 호출, downloads, /admin proxy
-│   ├── content.js              인스펙터, 액션 자동 실행, 탐색 자동 감지
-│   ├── lib/
-│   │   ├── dom_capture.js      공통 추출/해시 (extension 과 동치)
-│   │   ├── storage.js          chrome.downloads → eeum-bench/{cases,runs}/
-│   │   └── api.js              /plan, /baseline, /judge, /dom/*, /admin/* 호출
-│   ├── panel/                  사이드패널 (4탭 UI: 케이스 / 실행 / 탐색 / DB)
-│   └── views/
-│       ├── case-builder.js
-│       ├── runner.js           eeum + baseline 자동 동시 실행
-│       ├── explorer.js
-│       └── dashboard.js        "DB" 탭 — /admin/stats + /admin/reset
-└── bench-viewer/               결과 시각화 정적 페이지 (file:// 로 열어 사용)
-    ├── index.html
-    ├── viewer.css
-    └── viewer.js
-```
+`/judge`는 `tokens` 대신 `judge_tokens`를 사용합니다. `/dom/*`, `/admin/reset`, `/admin/stats`, `/health`는 경량 제어 응답입니다.
 
 ## 환경변수
 
-`server/.env` (`.env.example` 복사):
+서버 설정은 `server/.env` 또는 프로세스 환경변수에서 읽습니다.
 
 | 변수 | 기본값 | 설명 |
 |---|---|---|
-| `OPENAI_API_KEY` | — | **필수**. 채팅 + 임베딩 + judge 전부 동일 키 |
-| `CHAT_MODEL` | `gpt-4o-mini` | 시스템 채팅 (plan / baseline / intent 등) |
-| `JUDGE_MODEL` | `gpt-4.1-nano` | LLM-as-judge 전용. non-reasoning nano 라 가장 저렴 |
-| `EMBEDDING_MODEL` | `text-embedding-3-small` | |
-| `EMBEDDING_DIM` | `1536` | Qdrant 컬렉션 차원 |
-| `QDRANT_URL` | `http://qdrant:6333` | |
-| `NEO4J_URI` | `bolt://neo4j:7687` | |
-| `NEO4J_USER` / `NEO4J_PASSWORD` | `neo4j` / `password` | |
-| `POSTGRES_DSN` | `postgresql://eeum:eeum@postgres:5432/eeum` | |
+| `OPENAI_API_KEY` | 없음 | 필수 |
+| `CHAT_MODEL` | `gpt-4o-mini` | plan, baseline, intent 등 |
+| `JUDGE_MODEL` | `gpt-4.1-nano` | judge 전용 |
+| `SUMMARY_MODEL` | `gpt-4.1-nano` | `/dom/state` 페이지 요약 |
+| `EMBEDDING_MODEL` | `text-embedding-3-small` | Qdrant 검색 임베딩 |
+| `EMBEDDING_DIM` | `1536` | 임베딩 차원 |
+| `QDRANT_URL` | `http://qdrant:6333` | Qdrant 주소 |
+| `QDRANT_COLLECTION` | `dom_elements` | Qdrant 컬렉션 |
+| `NEO4J_URI` | `bolt://neo4j:7687` | Neo4j 주소 |
+| `NEO4J_USER` | `neo4j` | Neo4j 사용자 |
+| `NEO4J_PASSWORD` | `password` | Neo4j 비밀번호 |
+| `POSTGRES_DSN` | `postgresql://eeum:eeum@postgres:5432/eeum` | Postgres 연결 문자열 |
+| `SESSION_TTL_SECONDS` | `604800` | 세션 TTL |
 
-## 로컬 개발 (DB 만 Docker, API 는 호스트)
+Docker Compose는 `server/.env`에서 API key와 DB 계정 값을 읽습니다. 추가 환경변수를 컨테이너에서 변경하려면 Compose의 `api.environment`에도 전달해야 합니다.
+
+## 개발
+
+### 로컬 Python 환경
+
+```bash
+python3 -m venv server/.venv
+server/.venv/bin/pip install -r server/requirements.txt
+```
+
+로컬에서 API 실행:
 
 ```bash
 cd server
-python3.11 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-
-docker compose up -d qdrant neo4j postgres
-
-export OPENAI_API_KEY=sk-...
-export QDRANT_URL=http://localhost:6333
-export NEO4J_URI=bolt://localhost:7687
-export POSTGRES_DSN=postgresql://eeum:eeum@localhost:5432/eeum
-
-uvicorn main:app --reload --port 8000
+.venv/bin/uvicorn main:app --reload --port 8000
 ```
 
-## 벤치마크 워크플로
+이 경우 Qdrant, Neo4j, Postgres 주소를 로컬 포트 기준으로 설정해야 합니다.
 
-1. **DB 채우기** — 관리자 익스텐션 "탐색" 탭 ON → 평가하려는 사이트들 직접 돌아다님 → OFF
-2. **케이스 작성** — "케이스" 탭 → 페이지에서 타겟 클릭 → query/정답/안전 분류 입력 → 저장. 10~30개 정도 모아둔다
-3. **실행** — "실행" 탭 → 케이스 폴더에서 JSON 들 `Cmd+A` 선택 → 실행 (eeum + baseline 자동 동시 실행)
-4. **분석** — `bench-viewer/index.html` 을 브라우저에서 열고 runs/ 의 JSON 들을 드래그 → 모드별 평균 + case_id × mode 비교 매트릭스 + 승패 카운트
+### 테스트
 
-## 운영 메모
+```bash
+cd server
+.venv/bin/python -m unittest discover -s tests -v
+```
 
-- **세션 TTL**: 7일 sliding (Postgres `session_meta.expires_at`)
-- **state 캐시**: 별도 캐시 없음 — `/dom/check` 는 Neo4j 의 `State` 노드 존재 여부로 응답
-- **Postgres 스키마**: `conversations(session_id, role, content, created_at)` + `session_meta(session_id, last_url, expires_at, updated_at)` — 앱 시작 시 자동 마이그레이션
-- **Neo4j 리셋**: `/admin/reset` 권장. 수동은 `MATCH (n) DETACH DELETE n;`
-- **Qdrant 컬렉션**: 앱 시작 시 자동 생성 (`dom_elements`, COSINE, dim=1536). **page (state) 단위**: 1 state = 1 point, vector 는 LLM 페이지 요약의 임베딩
-- **OpenAI 호환성 핀**: `requirements.txt` 에 `httpx<0.28` (openai 1.54.0 의 `proxies` 인자 회피)
-- **임베딩 구조 마이그레이션 (element → page)**: 기존 element 단위 데이터가 있으면 schema 호환 X. 한 번 `/admin/reset` (관리자 익스텐션의 "DB" 탭) 후 탐색 모드로 재인덱싱.
+Chrome 기반 테스트까지 실행하려면 Playwright 브라우저를 설치합니다.
 
-## 트러블슈팅
+```bash
+server/.venv/bin/python -m playwright install chrome
+```
 
-| 증상 | 확인 |
+익스텐션 공유 코드와 문법 확인:
+
+```bash
+npm run build
+npm run check:generated
+node --check extension/background.js
+node --check extension/content.js
+node --check extension/sidebar/sidebar.js
+node --check benchmark-extension/background.js
+```
+
+### 프로젝트 문서
+
+| 문서 | 내용 |
 |---|---|
-| `OPENAI_API_KEY` 누락 | `server/.env` 또는 export |
-| `Connection refused` (qdrant/neo4j/postgres) | `docker compose ps` |
-| `proxies` TypeError | `pip install -r requirements.txt` 재실행 |
-| 벤치 익스텐션 케이스 저장 시 "Attempting to use a disconnected port object" | service worker 가 idle 로 죽음. 패널이 자동 재연결하지만 한 번 더 클릭 |
-| 벤치 익스텐션 폴더 선택 시 Chrome 강제 종료 | `webkitdirectory` 가 거대한 폴더를 enumerate — `Cmd+A` 다중 파일 선택만 사용 |
-| 사용자 익스텐션 "페이지 콘텐츠를 인식하지 못했습니다" | 탭 새로고침. content script 는 페이지 로드 시점에만 주입됨 |
-| Neo4j 인증 실패 | 비밀번호 바꿨으면 `docker compose down -v` 로 볼륨 초기화 |
-| `/judge` 결과 항상 0 | judge 모델이 평가 대상 모델보다 약하면 outcome_match 변별력 낮음 — 추후 모델 분리 예정 |
+| `spec.md` | 전체 설계 명세 |
+| `server/routers/SPEC.md` | 서버 엔드포인트와 라우터 함수 |
+| `server/services/SPEC.md` | 서비스 모듈 공개 함수 |
+| `extension/SPEC.md` | 사용자 익스텐션 함수와 메시지 |
+| `benchmark-extension/SPEC.md` | 관리자 익스텐션 함수와 메시지 |
+| `AGENTS.md` | Coding Agent 작업 규칙 |
+
+## 배포
+
+### 익스텐션 ZIP 생성
+
+```bash
+SERVER_URL=https://example.com just extension-zips
+```
+
+생성 파일:
+
+```text
+dist/eeum-extension.zip
+dist/eeum-benchmark-extension.zip
+```
+
+빌드 과정에서 원본 `config.js`는 수정하지 않고 ZIP 내부의 `SERVER_URL`만 지정한 주소로 바꿉니다.
+
+### 운영 서버
+
+`server/docker-compose.prod.yml`은 외부 Docker network `proxy`에 API를 연결합니다.
+
+```bash
+SERVER_URL=https://example.com just deploy
+```
+
+기본 network 이름은 `proxy`이며 `PROXY_NETWORK`로 변경할 수 있습니다.
+
+## 디렉터리
+
+```text
+eeum/
+├── server/                 FastAPI, DB 연동, 크롤러, 테스트
+├── extension/              일반 사용자용 Chrome 익스텐션
+├── benchmark-extension/    관리자용 Chrome 익스텐션
+├── bench-viewer/           run JSON 결과 시각화
+├── shared/                 두 익스텐션이 공유하는 소스
+├── scripts/                공유 코드 빌드와 ZIP 생성
+├── cases/                  저장된 benchmark 케이스
+├── spec.md
+└── AGENTS.md
+```

@@ -9,7 +9,7 @@ default:
 
 deploy: backend extension-zips
 
-release: extension-zips
+release: extension-zips generated-clean
   @if gh release view {{RELEASE_TAG}} >/dev/null 2>&1; then \
     gh release edit {{RELEASE_TAG}} \
       --title "eeum extension latest" \
@@ -29,6 +29,15 @@ release: extension-zips
 backend:
   cd server && docker compose -f docker-compose.prod.yml --project-name {{COMPOSE_PROJECT}} up -d --build
 
-extension-zips:
-  python3 scripts/build_extension_zips.py --server-url "{{SERVER_URL}}"
+crawler-service:
+  cd server && python -m tools.crawler_service
 
+extension-build:
+  npm ci
+  npm run build
+
+generated-clean: extension-build
+  git diff --exit-code -- extension/generated/shared.js benchmark-extension/generated/shared.js
+
+extension-zips: extension-build
+  python3 scripts/build_extension_zips.py --server-url "{{SERVER_URL}}"

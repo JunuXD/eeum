@@ -15,6 +15,7 @@
     <button class="tab active" data-tab="cases">케이스</button>
     <button class="tab" data-tab="run">실행</button>
     <button class="tab" data-tab="explore">탐색</button>
+    <button class="tab" data-tab="crawler">크롤러</button>
     <button class="tab" data-tab="dashboard">DB</button>
   </nav>
 
@@ -80,6 +81,44 @@
       <p id="case-status" class="status-line"></p>
     </section>
 
+    <section id="tab-crawler" class="tab-panel">
+      <h2>자동 크롤러</h2>
+      <p class="hint">State를 새로 수집하거나, 기존 노드의 버튼을 눌러 기존 노드 사이 edge만 보강합니다.</p>
+
+      <label>작업 모드</label>
+      <select id="crawler-mode">
+        <option value="discover">State 수집</option>
+        <option value="edges">기존 노드 edge 보강</option>
+      </select>
+
+      <label>Seed URL</label>
+      <input id="crawler-seed" type="url" placeholder="https://example.com" />
+
+      <div class="row">
+        <label class="compact">최대 State
+          <input id="crawler-max-pages" type="number" min="1" max="5000" value="50" />
+        </label>
+        <label class="compact">페이지 깊이
+          <input id="crawler-max-depth" type="number" min="0" max="100" value="0" />
+        </label>
+      </div>
+
+      <label><input id="crawler-click-enabled" type="checkbox" /> 안전 클릭 탐색 활성화</label>
+      <label>최대 클릭 깊이</label>
+      <input id="crawler-click-depth" type="number" min="1" max="10" value="1" disabled />
+      <label>State당 최대 버튼 클릭 수</label>
+      <input id="crawler-max-clicks" type="number" min="1" max="100" value="10" />
+
+      <div class="row">
+        <button id="crawler-start-btn" class="primary">시작</button>
+        <button id="crawler-stop-btn" class="danger" disabled>중지</button>
+        <button id="crawler-refresh-btn" class="secondary">새로고침</button>
+      </div>
+
+      <pre id="crawler-status" class="display-box">로컬 서비스 확인 중...</pre>
+      <p class="hint"><code>npm run crawler</code>로 로컬 서비스를 실행합니다.</p>
+    </section>
+
     <!-- ── 실행 ───────────────────────────────────── -->
     <section id="tab-run" class="tab-panel">
       <h2>벤치마크 실행</h2>
@@ -102,7 +141,7 @@
       <label>eeum 엔드포인트</label>
       <select id="run-eeum-endpoint">
         <option value="/plan">/plan — 자동 실행 + 안전 게이트</option>
-        <option value="/navigate">/navigate — RAG + 그래프 + LLM 결정자 (첫 hop 만 채점)</option>
+        <option value="/navigate">/navigate — RAG + 그래프 + LLM 결정자 (전체 경로 실행)</option>
       </select>
 
       <div class="row">
@@ -129,12 +168,16 @@
       <p class="hint">사용자가 손으로 페이지를 돌아다니면 상태가 자동으로 서버 DB(Qdrant/Neo4j)에 적재됩니다.</p>
 
       <div class="row">
-        <button id="explore-toggle-btn" class="primary">탐색 OFF</button>
+        <select id="explore-mode">
+          <option value="off">탐색 OFF</option>
+          <option value="auto">자동 탐색</option>
+        </select>
       </div>
 
       <p id="explore-status" class="status-line"></p>
 
       <ul id="explore-captures" class="capture-list"></ul>
+
     </section>
 
     <!-- ── DB (stats + reset) + 결과 뷰어 안내 ─────── -->

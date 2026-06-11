@@ -11,6 +11,7 @@ import { buildCaseBuilder } from "../views/case-builder.js";
 import { buildRunner } from "../views/runner.js";
 import { buildExplorer } from "../views/explorer.js";
 import { buildDashboard } from "../views/dashboard.js";
+import { buildCrawler } from "../views/crawler.js";
 
 // SW 가 idle 로 죽으면 port 가 disconnect 됨 → 사용 시점에 lazy 재연결.
 let port = null;
@@ -72,4 +73,5 @@ tabButtons.forEach((btn) => {
 buildCaseBuilder(ctx);
 buildRunner(ctx);
 buildExplorer(ctx);
+buildCrawler(ctx);
 buildDashboard(ctx);

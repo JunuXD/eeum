@@ -1,7 +1,10 @@
-from fastapi import APIRouter
+import time
+
+from fastapi import APIRouter, Query
 
 from core.config import settings
-from services import graph, vector_store
+from models.schemas import AdminStatesResponse, TokenUsage
+from services import graph, metrics, vector_store
 
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -47,3 +50,15 @@ async def stats() -> dict:
         "neo4j_states": state_count,
         "neo4j_edges": edge_count,
     }
+
+
+@router.get("/states", response_model=AdminStatesResponse)
+async def states(limit: int = Query(default=5000, ge=1, le=5000)) -> AdminStatesResponse:
+    metrics.start()
+    t0 = time.perf_counter()
+    result = await graph.list_states(limit)
+    return AdminStatesResponse(
+        states=result,
+        processing_ms=int((time.perf_counter() - t0) * 1000),
+        tokens=TokenUsage(**metrics.snapshot()),
+    )

@@ -9,49 +9,86 @@ class DomElement(BaseModel):
     role: str | None = None
     xpath: str
     id: str | None = None
+    class_name: str | None = None
     href: str | None = None
     type: str | None = None
     name: str | None = None
     placeholder: str | None = None
+    semantic_locator: dict | None = None
 
 
-class DomCheckRequest(BaseModel):
+class PageIdentity(BaseModel):
+    title: str = ""
+    active_navigation: list[str] = Field(default_factory=list)
+    headings: list[str] = Field(default_factory=list)
+    main_content: list[str] = Field(default_factory=list)
+
+
+class DomStateRequest(BaseModel):
     session_id: str | None = None
-    state_id: str
     url: str
-    dom_hash: str
-
-
-class DomCheckResponse(BaseModel):
-    session_id: str
-    expires_at: str
-    cache_miss: bool
-
-
-class DomUploadRequest(BaseModel):
-    session_id: str | None = None
-    state_id: str
-    url: str
-    dom_hash: str
-    referrer_state_id: str | None = None
-    trigger_xpath: str | None = None
     elements: list[DomElement]
+    page_identity: PageIdentity | None = None
 
 
-class DomUploadResponse(BaseModel):
+class DomStateResponse(BaseModel):
     session_id: str
     expires_at: str
-    stored: int
+    created: bool
+
+
+class DomTransitionRequest(BaseModel):
+    session_id: str | None = None
+    from_state_id: str
+    to_state_id: str
+    action_type: Literal["click", "submit", "select", "check"]
+    trigger_key: str
+    semantic_locator: dict
+    xpath_fallback: str | None = None
+    trigger_text: str | None = None
+    action_value: str | None = None
+
+
+class DomTransitionResponse(BaseModel):
+    session_id: str
+    expires_at: str
+    stored: bool
+
+
+class DomTransitionResultRequest(BaseModel):
+    from_state_id: str
+    to_state_id: str
+    trigger_key: str
+    located: bool
+    action_succeeded: bool
+    xpath_fallback: str | None = None
+
+
+class DomElementHealRequest(BaseModel):
+    """클라이언트 resolver 가 보정 매칭(heal)에 성공했을 때의 저장본 갱신 요청.
+
+    old_xpath / trigger_key 로 기존 descriptor 를 식별하고, xpath / text /
+    semantic_locator 를 현재 DOM 에서 다시 잰 값으로 교체한다.
+    """
+
+    state_id: str
+    old_xpath: str | None = None
+    trigger_key: str | None = None
+    from_state_id: str | None = None
+    to_state_id: str | None = None
+    action_type: str | None = None
+    xpath: str
+    text: str | None = None
+    semantic_locator: dict | None = None
 
 
 class QueryRequest(BaseModel):
     session_id: str | None = None
     query: str
     # restricted 페이지 (chrome://newtab 등) 나 snapshot 미수집 시 빈 값/None 가능.
-    # 그 경우 cold-start 인덱싱과 same-page 우선 로직은 자동 skip.
+    # 그 경우 현재 페이지 컨텍스트 없이 사전 수집된 DB만 검색.
     current_state_id: str | None = None
     current_url: str | None = None
-    current_dom_hash: str | None = None
     current_elements: list[DomElement] | None = None
 
 
@@ -61,6 +98,8 @@ class TargetElement(BaseModel):
     xpath: str
     tag: str
     text: str
+    semantic_locator: dict | None = None
+    hierarchy: list[str] = Field(default_factory=list)
 
 
 class NavigateAction(BaseModel):
@@ -70,7 +109,12 @@ class NavigateAction(BaseModel):
 
 class ClickAction(BaseModel):
     type: Literal["click"] = "click"
-    xpath: str
+    xpath: str = ""
+    semantic_locator: dict | None = None
+    trigger_key: str | None = None
+    from_state_id: str | None = None
+    to_state_id: str | None = None
+    action_type: str | None = None
 
 
 class ClickTextAction(BaseModel):
@@ -88,6 +132,11 @@ class SelectAction(BaseModel):
     type: Literal["select"] = "select"
     xpath: str
     value: str
+    semantic_locator: dict | None = None
+    trigger_key: str | None = None
+    from_state_id: str | None = None
+    to_state_id: str | None = None
+    action_type: str | None = None
 
 
 class ScrollAction(BaseModel):
@@ -163,6 +212,17 @@ class TokenUsage(BaseModel):
     total: int = 0
 
 
+class AdminState(BaseModel):
+    state_id: str
+    url: str
+
+
+class AdminStatesResponse(BaseModel):
+    states: list[AdminState] = Field(default_factory=list)
+    processing_ms: int = 0
+    tokens: TokenUsage = Field(default_factory=TokenUsage)
+
+
 class QueryResponse(BaseModel):
     session_id: str
     expires_at: str
@@ -173,7 +233,7 @@ class QueryResponse(BaseModel):
     # 로그인 필요/로그인 페이지 도착 등 사용자에게 보여줄 시스템 알림. None 이면 미표시.
     notice: str | None = None
     # same_page: 현재 페이지 안에서 끝남
-    # graph_path: Neo4j shortestPath 사용
+    # graph_path: Neo4j 품질 기반 최단 경로 사용
     # find_link: 현재 페이지 elements 에서 target host 향한 링크 click
     # direct_navigate: 그래프 비고 link 도 없어서 navigate 폴백
     # official_lookup: site_rules / Wikidata 로 호스트 찾아 navigate
