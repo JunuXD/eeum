@@ -12,6 +12,8 @@
 
 ## `query.py` (라우트는 `/navigate`)
 - `POST /navigate` → `QueryResponse` — **LLM 결정자 기반 + page 단위 검색**. DB 는 page 단위 후보를 만들고 LLM (`query_llm.decide`) 이 최종 target + navigation_path + reasoning + resolution + notice 작성. LLM 실패 시 결정적 fallback (`_build_deterministic`).
+  - **응답 직전 `safety.apply` 후처리** (LLM 경로·fallback 공통) — navigation_path 의 위험 click/type 을 highlight + wait_for_user 로 치환. 검사 풀 = current_elements + 선택된 target 후보의 저장 elements. 풀에 없는 미래 hop 은 ClickTextAction 의 text 검사가 커버
+  - **도착 페이지 요소 컨텍스트**: 후보 payload 의 `elements` (인덱싱 시점 actionable 스냅샷) 를 top-2 후보에 한해 LLM 프롬프트에 노출 — 도착 페이지에서의 type/select/click 을 결정자가 미리 계획 가능 ("마지막 1마일")
   - 의도 계층: `intent.extract` → `site_rules.lookup_direct_service` (정확 매칭 시 override) → 검색 약하고 (best_score < 0.55) hint 없을 때 `official_site.lookup` (Wikidata)
   - Qdrant top-30 (1 state = 1 point) → 룰 boost re-rank → top-5 후보로 LLM 에 입력
   - re-rank boost (page-level 만): same_domain +0.15, same_state +0.10, path_keyword +0.05
@@ -39,7 +41,7 @@
 
 ## `dom.py` (prefix `/dom`)
 - `POST /dom/check` → `DomCheckResponse` — Neo4j `State` 노드 존재 여부 → `cache_miss` bool
-- `POST /dom/upload` → `DomUploadResponse` — `auth.detect` → `page_summary.summarize` (LLM 1회) → `embedding.embed_one` (페이지 임베딩 1회) → `vector_store.upsert_state` + Neo4j `upsert_state` + (referrer 있으면) `add_edge`. `stored` 는 항상 0 또는 1 (page 단위)
+- `POST /dom/upload` → `DomUploadResponse` — `auth.detect` → `page_summary.summarize` (LLM 1회) → `embedding.embed_one` (페이지 임베딩 1회) → `vector_store.upsert_state` (actionable 요소 top-30 을 `element_ranker.select_actionable` 로 추려 payload `elements` 동봉) + Neo4j `upsert_state` + (referrer 있으면) `add_edge`. `stored` 는 항상 0 또는 1 (page 단위)
 
 ## `admin.py` (prefix `/admin`)
 - `POST /admin/reset` → dict — Qdrant 컬렉션 드롭&재생성 + Neo4j 전체 DETACH DELETE. 세션/대화는 보존

@@ -10,6 +10,7 @@
   7. top 1~2 후보에 대해 graph.shortest_path 미리 조회 (LLM 컨텍스트)
   8. query_llm.decide(...) → target_index + navigation_path + reasoning + resolution + notice
   9. LLM 응답 검증 → QueryResponse. 실패 시 결정적 fallback.
+  10. safety.apply — 위험 click/type 을 highlight + wait_for_user 로 치환 (/plan 과 동일)
 
 설계 변경 (element → page 임베딩 후):
   - 후보가 page (state) 단위. payload 에 xpath/tag/text 없음, summary 있음
@@ -30,6 +31,9 @@ from pydantic import ValidationError
 from models.schemas import (
     ClickAction,
     ClickTextAction,
+    DomElement,
+    NavFeedbackRequest,
+    NavFeedbackResponse,
     NavigateAction,
     NavigationStep,
     QueryRequest,
@@ -43,13 +47,17 @@ from models.schemas import (
 from services import (
     auth,
     conversations,
+    element_ranker,
     embedding,
+    feedback,
     graph,
     intent,
     metrics,
+    navigate_few_shot,
     official_site,
     page_summary,
     query_llm,
+    safety,
     session,
     site_rules,
     vector_store,
@@ -286,6 +294,7 @@ async def navigate(req: QueryRequest) -> QueryResponse:
             vector=vector,
             is_login_page=meta["is_login_page"],
             requires_auth=meta["requires_auth"],
+            elements=element_ranker.select_actionable(req.current_elements),
         )
         await graph.upsert_state(
             current_state_id,
@@ -411,6 +420,8 @@ async def navigate(req: QueryRequest) -> QueryResponse:
                 break
 
     # ── 6) LLM 결정자 호출
+    # 피드백 루프가 검증한 과거 성공 사례 — /plan 의 few-shot 과 대칭
+    fs_examples = await navigate_few_shot.retrieve(req.query)
     try:
         decision = await query_llm.decide(
             query=req.query,
@@ -425,8 +436,9 @@ async def navigate(req: QueryRequest) -> QueryResponse:
             direct_url=direct_url,
             used_direct=used_direct,
             used_official=used_official,
+            few_shot_examples=fs_examples,
         )
-        return _build_from_llm(
+        resp = _build_from_llm(
             decision=decision,
             candidates=candidates,
             graph_hops=graph_hops,
@@ -437,13 +449,14 @@ async def navigate(req: QueryRequest) -> QueryResponse:
             expires_at=expires_at,
             t0=t0,
         )
+        return _finalize(resp, req, candidates, graph_hops)
     except (json.JSONDecodeError, ValidationError, KeyError, ValueError, IndexError) as err:
         _log.warning("query_llm parse failed (%s) — fallback to deterministic", err)
     except Exception as err:  # network/timeout 등
         _log.warning("query_llm call failed (%s) — fallback to deterministic", err)
 
     # ── 7) Fallback: 결정적 로직
-    return _build_deterministic(
+    resp = _build_deterministic(
         candidates=candidates,
         graph_hops=graph_hops,
         current_state_id=current_state_id,
@@ -458,6 +471,77 @@ async def navigate(req: QueryRequest) -> QueryResponse:
         expires_at=expires_at,
         t0=t0,
     )
+    return _finalize(resp, req, candidates, graph_hops)
+
+
+def _finalize(
+    resp: QueryResponse,
+    req: QueryRequest,
+    candidates: list[dict],
+    graph_hops: list[dict],
+) -> QueryResponse:
+    # safety 후처리 후 등록 — 클라이언트가 실제로 받는 navigation_path 기준으로
+    # step↔edge 매핑이 잡혀야 피드백 인덱스가 어긋나지 않는다.
+    resp = _apply_safety(resp, req.current_elements or [], candidates)
+    resp.navigation_id = feedback.register(
+        session_id=resp.session_id,
+        query=req.query,
+        resolution=resp.resolution,
+        target_url=resp.target_element.url,
+        nav_path=resp.navigation_path,
+        graph_hops=graph_hops,
+    )
+    return resp
+
+
+@router.post("/navigate/feedback", response_model=NavFeedbackResponse)
+async def navigate_feedback(req: NavFeedbackRequest) -> NavFeedbackResponse:
+    metrics.start()
+    t0 = time.perf_counter()
+    session_id, expires_at = await session.touch_or_create(req.session_id)
+    result = await feedback.apply(
+        navigation_id=req.navigation_id,
+        steps=req.steps,
+        final_url=req.final_url,
+        abandoned=req.abandoned,
+        rating=req.rating,
+    )
+    return NavFeedbackResponse(
+        session_id=session_id,
+        expires_at=expires_at,
+        **result,
+        processing_ms=int((time.perf_counter() - t0) * 1000),
+        tokens=TokenUsage(**metrics.snapshot()),
+    )
+
+
+def _apply_safety(
+    resp: QueryResponse, elements, candidates: list[dict] | None = None
+) -> QueryResponse:
+    # /plan 과 동일한 결정적 게이트. 검사 풀 = 현재 페이지 elements + 선택된 target
+    # 후보의 저장 요소(인덱싱 스냅샷) — 도착 페이지 대상 click/type 도 xpath 로 검사
+    # 가능. 풀에 없는 미래 hop 은 ClickTextAction 의 text 검사가 커버한다.
+    pool = list(elements)
+    for c in candidates or []:
+        if c.get("state_id") == resp.target_element.state_id:
+            pool.extend(_stored_to_dom(c.get("elements") or []))
+            break
+    resp.navigation_path = safety.apply(resp.navigation_path, pool)
+    return resp
+
+
+def _stored_to_dom(stored: list) -> list[DomElement]:
+    out: list[DomElement] = []
+    for d in stored:
+        if not isinstance(d, dict) or not d.get("tag") or not d.get("xpath"):
+            continue
+        try:
+            out.append(
+                DomElement(**{k: v for k, v in d.items() if k in DomElement.model_fields})
+            )
+        except ValidationError:
+            continue
+    return out
 
 
 # ── LLM 응답 → QueryResponse ───────────────────────────────────────

@@ -191,6 +191,40 @@ class QueryResponse(BaseModel):
         "needs_clarification",
         "page_explain",
     ] = "same_page"
+    # 실행 피드백 (POST /navigate/feedback) 상관키. needs_clarification/page_explain
+    # 처럼 실행할 게 없는 응답은 None.
+    navigation_id: str | None = None
+    processing_ms: int = 0
+    tokens: TokenUsage = Field(default_factory=TokenUsage)
+
+
+class NavFeedbackStep(BaseModel):
+    # index 는 /navigate 응답 navigation_path 의 0-based 위치. 클라이언트가 뒤에
+    # 덧붙인 최종 클릭 등 범위 밖 인덱스는 서버가 무시.
+    index: int
+    status: Literal["ok", "fail", "skipped"]
+
+
+class NavFeedbackRequest(BaseModel):
+    navigation_id: str
+    session_id: str | None = None
+    # 실행 피드백: steps + final_url (+ abandoned). 👍/👎 단독 피드백: rating 만.
+    steps: list[NavFeedbackStep] = Field(default_factory=list)
+    final_url: str | None = None
+    # await_click 류에서 사용자가 강조된 요소를 클릭하지 않고 떠남 — 경로 고장이
+    # 아니라 사용자 선택이므로 엣지 fail 로 치지 않고 코퍼스 적재만 막는다.
+    abandoned: bool = False
+    rating: Literal["up", "down"] | None = None
+
+
+class NavFeedbackResponse(BaseModel):
+    session_id: str
+    expires_at: str
+    # known=False: navigation_id 가 만료/미발급 — 무시됨
+    known: bool
+    outcome: Literal["success", "fail", "partial", "unknown"]
+    edges_recorded: int = 0
+    example_stored: bool = False
     processing_ms: int = 0
     tokens: TokenUsage = Field(default_factory=TokenUsage)
 

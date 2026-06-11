@@ -34,6 +34,59 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return dot / (math.sqrt(na) * math.sqrt(nb))
 
 
+_ACTIONABLE_TAGS = {"input", "textarea", "select", "button", "a"}
+_FORM_TAGS = {"input", "textarea", "select"}
+
+
+def select_actionable(
+    elements: list[DomElement] | None,
+    top_n: int = 30,
+) -> list[dict]:
+    """인덱싱 시점에 페이지의 actionable 요소를 저장용 compact dict 로 추림.
+
+    /navigate 결정자가 도착 페이지의 인터랙션 요소(검색창/주요 버튼)를 미리 알 수
+    있도록 Qdrant payload 에 싣는 용도. 임베딩 없이 결정적 — form 입력 > button > a
+    순으로 우선하고, 식별 신호 없는 요소·hidden input·중복은 제외.
+    """
+    buckets: dict[str, list[dict]] = {"form": [], "button": [], "link": []}
+    seen: set[tuple[str, str]] = set()
+    for el in elements or []:
+        tag = (el.tag or "").lower()
+        if tag not in _ACTIONABLE_TAGS or not el.xpath:
+            continue
+        if tag == "input" and (el.type or "").lower() == "hidden":
+            continue
+        text = (el.text or "").strip()
+        ident = (
+            text
+            or (el.aria_label or "").strip()
+            or (el.placeholder or "").strip()
+            or (el.name or "").strip()
+            or (el.id or "").strip()
+        )
+        if not ident:
+            continue
+        key = (tag, ident[:40])
+        if key in seen:
+            continue
+        seen.add(key)
+        d: dict = {"tag": tag, "xpath": el.xpath, "text": text[:60]}
+        for k in ("aria_label", "placeholder", "type", "name"):
+            v = getattr(el, k, None)
+            if v:
+                d[k] = v[:60]
+        if el.href:
+            d["href"] = el.href[:200]
+        if tag in _FORM_TAGS:
+            buckets["form"].append(d)
+        elif tag == "button":
+            buckets["button"].append(d)
+        else:
+            buckets["link"].append(d)
+    out = buckets["form"] + buckets["button"] + buckets["link"]
+    return out[:top_n]
+
+
 async def rank(
     query: str,
     elements: list[DomElement],

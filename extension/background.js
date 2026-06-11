@@ -314,6 +314,9 @@ async function callPlan(query, snapshot) {
       explanation,
       actions: [...navPath, ...finalClick],
       needs_more_elements: !target,
+      // 실행 결과를 서버 학습 루프로 돌려보내기 위한 상관키.
+      // finalClick 은 서버 nav_path 밖 인덱스라 서버가 무시한다.
+      feedback: data.navigation_id ? { navigation_id: data.navigation_id } : null,
     };
   }
 
@@ -461,14 +464,52 @@ async function handleRestrictedPage(tabId, query, port) {
 
   const remaining = actions.slice(1);
   if (remaining.length === 0) {
-    await notifySidebar(port, { type: "AUTOMATION_COMPLETE" });
+    await postNavigateFeedback(
+      response.feedback,
+      [{ index: 0, status: "ok" }],
+      false,
+      tabId
+    );
+    await notifySidebar(port, {
+      type: "AUTOMATION_COMPLETE",
+      payload: { navigation_id: response.feedback?.navigation_id ?? null },
+    });
     return;
   }
 
-  // navigate된 새 페이지에 content script 주입 후 남은 액션 실행
+  // navigate된 새 페이지에 content script 주입 후 남은 액션 실행.
+  // 첫 navigate 는 위에서 직접 실행했으므로 피드백 인덱스를 1 보정.
   await ensureContentScript(tabId);
   await new Promise((r) => setTimeout(r, 800));
-  await runActions(remaining, tabId, port);
+  await runActions(
+    remaining,
+    tabId,
+    port,
+    response.feedback ? { ...response.feedback, indexOffset: 1 } : null
+  );
+}
+
+// ── /navigate 실행 피드백 ──────────────────────────────────
+// 실행 결과(step별 ok/fail + 최종 URL)를 서버로 돌려보내 엣지 가중치 갱신 +
+// 성공 사례 코퍼스 적재에 쓰게 한다. 실패해도 본 흐름에는 영향 없음.
+async function postNavigateFeedback(ctx, steps, abandoned, tabId) {
+  if (!ctx?.navigation_id) return;
+  try {
+    const sess = await getSession();
+    const tab = tabId ? await chrome.tabs.get(tabId).catch(() => null) : null;
+    const finalUrl =
+      tab?.url && !RESTRICTED_URL_RE.test(tab.url) ? tab.url : null;
+    const offset = ctx.indexOffset || 0;
+    await postJSON("/navigate/feedback", {
+      navigation_id: ctx.navigation_id,
+      session_id: sess.session_id,
+      steps: steps.map((s) => ({ index: s.index + offset, status: s.status })),
+      final_url: finalUrl,
+      abandoned,
+    });
+  } catch (err) {
+    console.warn("[eeum] navigate feedback failed:", err);
+  }
 }
 
 // ── 액션 실행 파이프라인 ───────────────────────────────────
@@ -478,12 +519,17 @@ const runtime = {
   awaitingInputTabId: null, // await_type/await_select 진행 중일 때 set
 };
 
-async function runActions(actions, tabId, port) {
+async function runActions(actions, tabId, port, feedbackCtx) {
   runtime.running = true;
   const total = actions.length;
+  const stepResults = [];
+  let aborted = false;
 
   for (let i = 0; i < total; i++) {
-    if (!runtime.running) break;
+    if (!runtime.running) {
+      aborted = true; // 사용자 STOP — 경로 고장 아님
+      break;
+    }
 
     const action = actions[i];
     await notifySidebar(port, {
@@ -546,6 +592,7 @@ async function runActions(actions, tabId, port) {
     }
 
     if (!result || !result.ok) {
+      stepResults.push({ index: i, status: "fail" });
       await notifySidebar(port, {
         type: "ACTION_ERROR",
         payload: {
@@ -554,6 +601,7 @@ async function runActions(actions, tabId, port) {
         },
       });
       runtime.running = false;
+      await postNavigateFeedback(feedbackCtx, stepResults, false, tabId);
       return;
     }
 
@@ -571,6 +619,8 @@ async function runActions(actions, tabId, port) {
     // await_click 결과: 사용자가 강조된 요소를 클릭하지 않으면 시퀀스 중단.
     if (action.type === "await_click" || action.type === "await_click_text") {
       if (!result.userClicked) {
+        // 요소는 찾았지만 사용자가 떠남 — 엣지 fail 아님 (abandoned 로 보고)
+        stepResults.push({ index: i, status: "skipped" });
         port?.postMessage({ type: "ACTION_DONE", payload: { stepIndex: i } });
         const text = result.timedOut
           ? "대기 시간이 초과되어 작업을 중단합니다. 필요하면 다시 요청해주세요."
@@ -581,10 +631,12 @@ async function runActions(actions, tabId, port) {
         });
         await notifySidebar(port, { type: "AUTOMATION_COMPLETE" });
         runtime.running = false;
+        await postNavigateFeedback(feedbackCtx, stepResults, true, tabId);
         return;
       }
     }
 
+    stepResults.push({ index: i, status: "ok" });
     port?.postMessage({ type: "ACTION_DONE", payload: { stepIndex: i } });
 
     if (result.navigated) {
@@ -599,7 +651,14 @@ async function runActions(actions, tabId, port) {
     }
   }
 
-  await notifySidebar(port, { type: "AUTOMATION_COMPLETE" });
+  await postNavigateFeedback(feedbackCtx, stepResults, aborted, tabId);
+  // navigation_id 가 있으면 사이드바가 완료 버블에 👍/👎 평가 버튼을 띄운다.
+  await notifySidebar(port, {
+    type: "AUTOMATION_COMPLETE",
+    payload: {
+      navigation_id: !aborted ? feedbackCtx?.navigation_id ?? null : null,
+    },
+  });
   runtime.running = false;
 }
 
@@ -650,7 +709,7 @@ chrome.runtime.onConnect.addListener((port) => {
           });
         }
 
-        await runActions(response.actions || [], tabId, port);
+        await runActions(response.actions || [], tabId, port, response.feedback);
       } catch (err) {
         await notifySidebar(port, {
           type: "ACTION_ERROR",
@@ -672,6 +731,18 @@ chrome.runtime.onConnect.addListener((port) => {
       // await_type/await_select 진행 중이면 content.js 의 "계속" 누른 효과로 RESUME 포워딩.
       if (runtime.awaitingInputTabId !== null) {
         sendToTab(runtime.awaitingInputTabId, { type: "RESUME_AWAIT_INPUT" });
+      }
+    } else if (msg.type === "RATE_NAVIGATION") {
+      // 완료 버블의 👍/👎 — 서버 학습 루프의 명시적 피드백 (가장 강한 신호).
+      try {
+        const sess = await getSession();
+        await postJSON("/navigate/feedback", {
+          navigation_id: msg.payload.navigation_id,
+          session_id: sess.session_id,
+          rating: msg.payload.rating,
+        });
+      } catch (err) {
+        console.warn("[eeum] rating feedback failed:", err);
       }
     } else if (msg.type === "DB_STATS") {
       try {

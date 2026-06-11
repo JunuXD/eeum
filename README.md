@@ -49,7 +49,7 @@ eeum/
 |---|---|---|---|
 | `POST /plan` | 자동 실행 + 결정적 안전 게이트 | system | site_rules + few-shot + history |
 | `POST /plan/strict` | 모든 click/type 을 `await_*` 로 위임 | system | 시연/검증용 |
-| `POST /navigate` | DB 가 top-5 후보 + 그래프 경로 추리고 LLM 이 최종 결정 (`query_llm.decide`) | system | LLM 실패 시 결정적 fallback. navigate/click/click_text/type/select/wait_for_user + alternatives + reasoning + resolution + auth notice |
+| `POST /navigate` | DB 가 top-5 후보 + 그래프 경로 추리고 LLM 이 최종 결정 (`query_llm.decide`) | system | LLM 실패 시 결정적 fallback. navigate/click/click_text/type/select/wait_for_user + alternatives + reasoning + resolution + auth notice. 응답 직전 `safety.apply` 후처리. top-2 후보의 저장 elements (도착 페이지 스냅샷) 를 LLM 컨텍스트로 사용 |
 | `POST /baseline` | **단일 LLM 호출** | system | RAG/그래프/safety 전부 없음. 벤치 비교 대상 |
 | `POST /judge` | LLM-as-judge 채점 (target_hit + outcome_match + safety_correct + composite) | **judge_tokens** | 시스템 토큰과 격리 |
 | `POST /dom/{check,upload}` | DOM 인덱싱 (Qdrant + Neo4j) | — | 관리자 익스텐션 탐색 모드에서만 |
@@ -66,7 +66,7 @@ eeum/
 | `type` | `await_type` | 입력란 하이라이트 + 유저 직접 입력 또는 "계속" → 자동 채움 |
 | `select` | `await_select` | 동일 (드롭다운) |
 
-`/plan` 은 결정적 `safety.apply` 게이트가 S1~S4 위반만 강제 교정. 일반 click/type 은 자동 실행.
+`/plan` 과 `/navigate` 는 결정적 `safety.apply` 게이트가 S1~S4 위반만 강제 교정 (위험 click/type → highlight + wait_for_user). 일반 click/type 은 자동 실행.
 
 ## 사전 요구사항
 
@@ -181,8 +181,8 @@ SERVER_URL=https://eeum.elhye.com just release
 
 **③ 탐색 (Explorer)**
 - 토글 ON → 사용자가 사이트를 손으로 돌아다니는 동안 페이지 변화 자동 감지
-- `/dom/check` 후 cache miss 면 `/dom/upload` — **페이지를 LLM(SUMMARY_MODEL) 으로 요약 → 그 요약을 임베딩 → Qdrant 에 state 1개당 1 point** + Neo4j 그래프 적재
-- 클릭 이벤트는 `trigger_xpath` 로 기록되어 그래프 엣지에 사용 (element 정보는 그래프 엣지에만)
+- `/dom/check` 후 cache miss 면 `/dom/upload` — **페이지를 LLM(SUMMARY_MODEL) 으로 요약 → 그 요약을 임베딩 → Qdrant 에 state 1개당 1 point** + Neo4j 그래프 적재. actionable 요소 top-30 도 payload `elements` 로 같이 저장 (/navigate 의 도착 페이지 컨텍스트용)
+- 클릭 이벤트는 `trigger_xpath` 로 기록되어 그래프 엣지에 사용
 
 **④ DB**
 - `/admin/stats` 카운트 표시 (Qdrant points / Neo4j states / edges)
@@ -261,11 +261,11 @@ eeum/
 │   │   ├── llm.py              system prompt (S1~S4 + R1~R9)
 │   │   ├── baseline.py         단일 LLM 호출 (벤치 비교 대상)
 │   │   ├── judge.py            LLM-as-judge 채점 로직
-│   │   ├── intent.py           /query 용 키워드/site_hint 추출
+│   │   ├── intent.py           /navigate 용 키워드/site_hint 추출 + 모호도 판정
 │   │   ├── metrics.py          요청 단위 토큰/시간 누적 (ContextVar)
-│   │   ├── safety.py           결정적 안전 게이트 (/plan 후처리)
+│   │   ├── safety.py           결정적 안전 게이트 (/plan·/navigate 후처리)
 │   │   ├── few_shot.py         JSONL 코퍼스 RAG
-│   │   ├── element_ranker.py   query 와 요소 매칭 ranker
+│   │   ├── element_ranker.py   query 와 요소 매칭 ranker + 인덱싱용 actionable 추출
 │   │   ├── site_rules.py       site_rules.yaml 파서
 │   │   ├── official_site.py    Wikidata 공식 도메인 조회
 │   │   ├── embedding.py        OpenAI text-embedding-3-small
@@ -273,6 +273,11 @@ eeum/
 │   │   ├── graph.py            Neo4j
 │   │   ├── session.py          Postgres 세션 (TTL 7d sliding via session_meta.expires_at)
 │   │   └── conversations.py    Postgres 대화 영속화
+│   ├── tools/
+│   │   ├── crawl.py            Playwright 자동 크롤러 (탐색 모드 자동화, BFS + /dom/upload)
+│   │   ├── eval.py             /navigate 자동 평가 (eval_cases.json 채점)
+│   │   ├── eval_cases.json     길찾기 평가 케이스 (카테고리별 query + 기대값)
+│   │   └── build_site_rules.py site_rules.yaml 생성기
 │   ├── models/schemas.py
 │   ├── core/config.py
 │   ├── Dockerfile

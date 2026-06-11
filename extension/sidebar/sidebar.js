@@ -83,13 +83,18 @@
         setStatus("waiting", "사용자 확인 대기");
         break;
 
-      case "AUTOMATION_COMPLETE":
+      case "AUTOMATION_COMPLETE": {
         removeById("thinking-msg");
-        appendMessage("complete", "작업이 완료되었습니다.");
+        const bubble = appendMessage("complete", "작업이 완료되었습니다.");
+        // /navigate 실행이면 명시적 피드백(👍/👎) 수집 — 서버 학습 루프의 골드 라벨
+        if (msg.payload?.navigation_id) {
+          appendRatingButtons(bubble, msg.payload.navigation_id);
+        }
         setStatus("ready", "완료됨");
         setRunning(false);
         hideProgress();
         break;
+      }
 
       case "CONVERSATION_CLEARED":
         clearMessagesUI();
@@ -463,6 +468,34 @@
     messagesEl.appendChild(el);
     scrollToBottom();
     return el;
+  }
+
+  function appendRatingButtons(bubble, navigationId) {
+    const wrap = document.createElement("div");
+    wrap.className = "rating-buttons";
+    const label = document.createElement("span");
+    label.className = "rating-label";
+    label.textContent = "도움이 됐나요?";
+    wrap.appendChild(label);
+    for (const rating of ["up", "down"]) {
+      const btn = document.createElement("button");
+      btn.className = "rating-btn";
+      btn.type = "button";
+      btn.textContent = rating === "up" ? "👍" : "👎";
+      btn.addEventListener("click", () => {
+        if (port) {
+          port.postMessage({
+            type: "RATE_NAVIGATION",
+            payload: { navigation_id: navigationId, rating },
+          });
+        }
+        label.textContent = "피드백 감사합니다!";
+        wrap.querySelectorAll(".rating-btn").forEach((b) => b.remove());
+      });
+      wrap.appendChild(btn);
+    }
+    bubble.appendChild(wrap);
+    scrollToBottom();
   }
 
   function appendErrorMessage(text) {

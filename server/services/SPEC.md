@@ -13,7 +13,7 @@
 - `embed_one(text: str) -> list[float]` — 1건 wrapper
 
 ## `page_summary.py` — 페이지 단위 요약 + 설명 (두 용도 분리)
-- `summarize(url: str, elements) -> str` — **Qdrant 임베딩 입력용**. 검색 친화적 키워드/동의어 ("~하고 싶어", "장바구니/카트/cart") 포함하도록 prompt 명시. SUMMARY_MODEL (기본 `gpt-4.1-nano`) 1회 호출. 길이 가변. 실패 시 fallback (URL + 짧은 텍스트 조합)
+- `summarize(url: str, elements, page_text: str | None = None) -> str` — **Qdrant 임베딩 입력용**. `page_text` (제목/헤딩/활성 메뉴) 가 있으면 요약 LLM 입력에 포함해 식별력↑. 검색 친화적 키워드/동의어 ("~하고 싶어", "장바구니/카트/cart") 포함하도록 prompt 명시. SUMMARY_MODEL (기본 `gpt-4.1-nano`) 1회 호출. 길이 가변. 실패 시 fallback (URL + 짧은 텍스트 조합)
 - `describe(url: str, elements) -> str` — **사용자 노출용 (page-explain 응답)**. 평서체 2~4문장. 검색용 동의어 나열·"~하고 싶어"류 사용자 의도 모방 표현 금지. summarize 와 동일 모델 호출. 동어반복 없는 자연스러운 페이지 설명. `/navigate` 의 `resolution=page_explain` 분기에서 사용. 실패 시 fallback (URL + 요소 텍스트 일부)
 
 ## `intent.py` — `/navigate` 키워드 추출 + 모호도 판정
@@ -26,7 +26,7 @@
 
 ## `query_llm.py` — `/navigate` 최종 결정자 (LLM 1회)
 - `decide(*, query, keyword, value, site_hint, candidates, graph_hops, current_url, current_state_id, current_elements, direct_url, used_direct, used_official) -> dict` — LLM 에 **page 단위 후보 리스트 (summary 포함)** + 그래프 hops + 현재 페이지 elements + fallback_url 컨텍스트를 주고 JSON 한 덩어리로 결정 받음. 응답: `{target_index, navigation_path, reasoning, resolution, notice}`
-- 환각 방지: `target_index` 는 후보 인덱스 한정, click(_text) xpath/text 는 graph_hops 또는 current_page.elements 의 값에서만 골라쓰도록 system prompt 명시
+- 환각 방지: `target_index` 는 후보 인덱스 한정, click(_text)/type/select 의 xpath/text 는 graph_hops, current_page.elements, 또는 target 후보의 저장 elements (인덱싱 스냅샷, top-2 후보만 프롬프트 노출) 값에서만 골라쓰도록 system prompt 명시
 - same_page 일 때 navigation_path 는 빈 배열 [] (클라이언트가 current_elements 매칭)
 - JSON 파싱/검증 실패 시 caller (query.py) 가 결정적 fallback 으로 자동 전환
 
@@ -48,7 +48,7 @@
   - `requires_auth`: URL path 가 `/mypage`/`/account`/`/cart`/`/orders` 등 패턴. 로그인 페이지 자체는 False
 - `/dom/upload` 와 `/navigate` cold-start 인덱싱 양쪽에서 호출 → Qdrant payload + Neo4j State 노드 속성으로 저장
 
-## `safety.py` — 결정적 안전 게이트 (`/plan` 후처리)
+## `safety.py` — 결정적 안전 게이트 (`/plan`·`/navigate` 후처리)
 - `is_dangerous_target(el: DomElement) -> bool` — button/a 텍스트에 S1 키워드(발급/신청/결제/...) 포함
 - `is_password_input(el: DomElement) -> bool` — type=password 또는 비밀번호 관련 attr
 - `is_card_input(el: DomElement) -> bool` — 카드번호/CVC/유효기간 관련
@@ -59,8 +59,22 @@
 - `format_block(examples: list[dict]) -> str` — system prompt 에 끼울 텍스트 블록
 - `reset_cache() -> None` — 핫리로드/테스트용
 
-## `element_ranker.py` — query 기반 요소 ranking
+## `navigate_few_shot.py` — `/navigate` 성공 사례 코퍼스 (자가 개선 RAG)
+- `retrieve(query: str, top_k=3) -> list[dict]` — 코사인 ≥ MIN_SCORE(0.45). 레코드: `{navigation_id, query, target_url, resolution, navigation_path}`
+- `format_block(examples: list[dict]) -> str` — query_llm system prompt 용 블록
+- `add_example(record: dict) -> bool` — feedback.apply 가 검증 통과 건만 호출. (query, target_url) 중복 skip, 상한 500
+- `remove_example(navigation_id: str) -> bool` — 👎 피드백으로 철회
+- `reset_cache() -> None`
+- 저장 경로: `NAVIGATE_FEW_SHOT_PATH` (settings.navigate_few_shot_path). 비우면 services/ 옆 — compose 는 `/data/navigate_few_shot.jsonl` (api_data volume) 로 override 해 rebuild 에도 유지
+
+## `feedback.py` — `/navigate` 실행 피드백 루프 (in-memory pending, TTL 30분)
+- `register(*, session_id, query, resolution, target_url, nav_path, graph_hops) -> str` — `/navigate` 응답 직전 호출 (safety 적용 후). navigation_id 발급 + step↔graph hop 매핑 저장
+- `apply(*, navigation_id, steps, final_url, abandoned, rating) -> dict` — `{known, outcome, edges_recorded, example_stored}`. ① step ok/fail → 엣지 success/fail 카운터 ② "전 step ok AND (도착 URL 일치 OR 👍) AND not abandoned" 통과 시 navigate_few_shot 적재, 👎 시 철회
+- `reset_cache() -> None` — 테스트용
+
+## `element_ranker.py` — query 기반 요소 ranking + 인덱싱용 actionable 추출
 - `rank(query: str, elements: list[DomElement], top_k: int) -> list[DomElement]` — 임베딩 + cosine 으로 정렬 후 상위 top_k
+- `select_actionable(elements: list[DomElement] | None, top_n=30) -> list[dict]` — 인덱싱 시점에 actionable 요소(form > button > a 우선)를 저장용 compact dict 로 추림. 임베딩 없이 결정적. hidden input·식별 신호 없는 요소·중복 제외. Qdrant payload `elements` 용
 
 ## `site_rules.py` — `site_rules.yaml` 파서
 - `lookup(url: str) -> dict | None` — 호스트로 site 규칙 조회
@@ -74,13 +88,14 @@
 
 ## `vector_store.py` — Qdrant (page 단위)
 - `ensure_collection() -> None` — startup. 컬렉션 없으면 생성 (cosine, dim 1536, payload index `state_id`)
-- `upsert_state(state_id, url, dom_hash, summary, vector, is_login_page=False, requires_auth=False) -> int` — **1 state = 1 point**. point id 는 state_id 의 UUIDv5 → 자동 overwrite. payload: `{state_id, url, dom_hash, summary, is_login_page, requires_auth}`. 반환: 항상 1
-- `search(query_vector: list[float], top_k=5) -> list[dict]` — `{score, state_id, url, dom_hash, summary, is_login_page, requires_auth}` 리스트
+- `upsert_state(state_id, url, dom_hash, summary, vector, is_login_page=False, requires_auth=False, elements=None) -> int` — **1 state = 1 point**. point id 는 state_id 의 UUIDv5 → 자동 overwrite. payload: `{state_id, url, dom_hash, summary, is_login_page, requires_auth, elements}` (elements = `select_actionable` 결과 dict 리스트). 반환: 항상 1
+- `search(query_vector: list[float], top_k=5) -> list[dict]` — `{score, state_id, url, dom_hash, summary, is_login_page, requires_auth, elements}` 리스트 (구버전 point 는 elements 키 없을 수 있음)
 
 ## `graph.py` — Neo4j
 - `ensure_constraints() -> None` — startup. `State.state_id` UNIQUE
 - `close() -> None` — shutdown
 - `state_exists(state_id) -> bool` — State 노드 존재 여부. `/dom/check` 히트 판정용
+- `resolve_start(state_id, url) -> str | None` — 길찾기 출발 노드 해석. 1순위 state_id 정확 일치, 2순위 같은 URL 노드 중 나가는 엣지 최다 (콘텐츠 허브의 dom_hash 흔들림 폴백). 그래프에 없으면 None
 - `upsert_state(state_id, url, dom_hash, is_login_page=False, requires_auth=False) -> None` — MERGE + auth 메타 SET
 - `add_edge(from_state_id, to_state_id, trigger_xpath, trigger_text) -> None` — MERGE 엣지. 같은 (from,to) 면 trigger 갱신
 - `shortest_path(from_state_id, to_state_id) -> list[dict]` — 최대 hop 20. 각 hop = `{trigger_xpath, trigger_text, from_url, to_url}`

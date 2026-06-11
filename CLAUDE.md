@@ -44,15 +44,15 @@ private (`_` prefix) 함수와 한 모듈 내부에서만 쓰는 helper 는 SPEC
 핵심 엔드포인트:
 - `/plan`, `/plan/strict` — LLM 풀 파이프라인 (site_rules + few-shot + safety)
 - `/baseline` — 단일 LLM 호출 (벤치 비교 대상)
-- `/navigate` — Qdrant + Neo4j shortestPath + LLM 결정자 (사이트 간 경로 탐색)
+- `/navigate` — Qdrant + Neo4j shortestPath + LLM 결정자 (사이트 간 경로 탐색) + safety 후처리. 도착 페이지 elements (payload 스냅샷) 를 결정자 컨텍스트로 사용
 - `/judge` — LLM-as-judge 채점 (judge_tokens 별도)
 - `/dom/check`, `/dom/upload` — DB 채우기
 - 응답 공통: `processing_ms` (서버 처리 시간) + `tokens: {prompt, completion, embedding, total}`
 
 DB 사용 현황:
 - **Qdrant + Neo4j 는 `/navigate` 전용**. `/plan` 계열은 stateless
-- **Qdrant 는 page (state) 단위**. 1 state = 1 point (vector = `page_summary` 의 임베딩). DOM element 단위 인덱싱 X — element 정보는 Neo4j edge 의 `trigger_xpath/text` 와 클라이언트가 매번 보내주는 `current_elements` 로만 사용
-- **탐색 모드 (관리자 익스텐션)** 에서만 DB 채워짐
+- **Qdrant 는 page (state) 단위**. 1 state = 1 point (vector = `page_summary` 의 임베딩). DOM element 단위 인덱싱 (별도 point) X — 단, 인덱싱 시점의 actionable 요소 top-30 (`element_ranker.select_actionable`) 은 payload `elements` 로 같이 저장되어 /navigate 결정자의 도착 페이지 컨텍스트 + safety 검사 풀로 사용. 그 외 element 정보는 Neo4j edge 의 `trigger_xpath/text` 와 클라이언트가 보내주는 `current_elements`
+- **탐색 모드 (관리자 익스텐션) 또는 `server/tools/crawl.py` (Playwright 자동 크롤러)** 로만 DB 채워짐. 길찾기 회귀 평가는 `cd server && python -m tools.eval` (eval_cases.json 채점, 재크롤 불필요)
 - 자세한 건 README "엔드포인트 요약" 표 + spec.md
 
 ## 자주 까먹는 것

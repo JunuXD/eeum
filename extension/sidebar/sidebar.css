@@ -605,6 +605,32 @@ header {
   box-shadow: var(--shadow);
 }
 
+.rating-buttons {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.rating-label {
+  font-size: 12px;
+  color: #4a6b50;
+}
+
+.rating-btn {
+  padding: 3px 8px;
+  border: 1px solid rgba(27,94,32,0.18);
+  border-radius: var(--radius-sm);
+  background: rgba(255,255,255,0.65);
+  font-size: 13px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.rating-btn:hover {
+  background: white;
+}
+
 /* ── 진행 바 ── */
 #progress-bar {
   height: 3px;

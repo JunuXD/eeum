@@ -1,8 +1,9 @@
 """Qdrant — page (state) 단위 벡터 저장.
 
 1 state = 1 point. vector 는 페이지 요약(`page_summary.summarize`)의 임베딩.
-DOM element 단위 인덱싱은 더 이상 하지 않는다. 그래프 edge 의 trigger 와
-클라이언트가 매번 보내주는 `current_elements` 로 element-level 정보는 충분.
+DOM element 단위 인덱싱(별도 point)은 하지 않지만, 인덱싱 시점의 actionable 요소
+top-N(`element_ranker.select_actionable`)을 payload `elements` 에 같이 실어
+/navigate 결정자가 도착 페이지 요소를 미리 알 수 있게 한다.
 """
 from __future__ import annotations
 
@@ -58,6 +59,7 @@ async def upsert_state(
     vector: list[float],
     is_login_page: bool = False,
     requires_auth: bool = False,
+    elements: list[dict] | None = None,
 ) -> int:
     """state 1개 = point 1개. 같은 state_id 면 id 충돌로 overwrite."""
     client = _qdrant()
@@ -74,6 +76,7 @@ async def upsert_state(
                     "summary": summary,
                     "is_login_page": is_login_page,
                     "requires_auth": requires_auth,
+                    "elements": elements or [],
                 },
             )
         ],

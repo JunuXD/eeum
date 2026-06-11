@@ -6,7 +6,15 @@ from models.schemas import (
     DomUploadRequest,
     DomUploadResponse,
 )
-from services import auth, embedding, graph, page_summary, session, vector_store
+from services import (
+    auth,
+    element_ranker,
+    embedding,
+    graph,
+    page_summary,
+    session,
+    vector_store,
+)
 
 
 router = APIRouter(prefix="/dom", tags=["dom"])
@@ -40,6 +48,7 @@ async def upload(req: DomUploadRequest) -> DomUploadResponse:
         vector=vector,
         is_login_page=meta["is_login_page"],
         requires_auth=meta["requires_auth"],
+        elements=element_ranker.select_actionable(req.elements),
     )
 
     await graph.upsert_state(
