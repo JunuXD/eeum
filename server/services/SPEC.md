@@ -86,10 +86,11 @@
 - `lookup(query: str) -> str | None` — query 핵심어 → Wikidata SEARCH → P856(official website) 추출. cross-site 의도 + 인덱스 cold 일 때만 호출
 - `reset_cache() -> None`
 
-## `vector_store.py` — Qdrant (page 단위)
-- `ensure_collection() -> None` — startup. 컬렉션 없으면 생성 (cosine, dim 1536, payload index `state_id`)
-- `upsert_state(state_id, url, dom_hash, summary, vector, is_login_page=False, requires_auth=False, elements=None) -> int` — **1 state = 1 point**. point id 는 state_id 의 UUIDv5 → 자동 overwrite. payload: `{state_id, url, dom_hash, summary, is_login_page, requires_auth, elements}` (elements = `select_actionable` 결과 dict 리스트). 반환: 항상 1
-- `search(query_vector: list[float], top_k=5) -> list[dict]` — `{score, state_id, url, dom_hash, summary, is_login_page, requires_auth, elements}` 리스트 (구버전 point 는 elements 키 없을 수 있음)
+## `vector_store.py` — Qdrant (page 단위, dense+sparse 하이브리드)
+- `ensure_collection() -> None` — startup. 컬렉션 없으면 생성 (cosine dim 1536 + sparse "sparse" IDF modifier, payload index `state_id`). 기존 컬렉션에 sparse 설정 없으면 in-place 추가
+- `sparse_vector(text: str, url="") -> SparseVector | None` — 요약/질의 토큰 (한국어 bigram 0.4 가중 + URL path/query 토큰 0.7 가중) → crc32 해시 index. 백필 도구(`tools/backfill_sparse.py`)와 공유
+- `upsert_state(state_id, url, dom_hash, summary, vector, is_login_page=False, requires_auth=False, elements=None) -> int` — **1 state = 1 point**. dense + sparse(summary,url) 같이 저장. point id 는 state_id 의 UUIDv5 → 자동 overwrite. payload: `{state_id, url, dom_hash, summary, is_login_page, requires_auth, elements}`. 반환: 항상 1
+- `search(query_vector: list[float], top_k=5, query_text=None) -> list[dict]` — `{score, sparse_norm, state_id, url, dom_hash, summary, ...}` 리스트. `score` 는 dense cosine (임계치/정렬 기준 유지), `sparse_norm` 은 질의별 max 정규화 0~1 — caller (query.py `_boost`) 가 가중 합산. query_text 없거나 sparse 실패 시 dense 단독 강등. sparse 전용 hit 는 score=0.0 으로 뒤에 덧붙음
 
 ## `graph.py` — Neo4j
 - `ensure_constraints() -> None` — startup. `State.state_id` UNIQUE
